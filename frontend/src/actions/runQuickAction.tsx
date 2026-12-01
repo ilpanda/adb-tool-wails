@@ -3,6 +3,8 @@ import {Button, Modal, message, notification} from 'antd';
 import {ExecuteAction, GetTerminalOpenMode, RevealPath} from '../../wailsjs/go/main/App';
 import {ACTION_META, QuickAction, actionLabel} from '../data/quickActions';
 import {ActionTask, TaskResult, useActionTaskStore} from '../store/actionTaskStore';
+import {getActionErrorGuidance} from './actionErrors';
+import {ActionErrorHelp} from '../component/ActionErrorHelp';
 
 interface RunContext {
     packageName: string;
@@ -56,15 +58,19 @@ function presentResult(task: ActionTask) {
     }
 
     if (task.status === 'error') {
+        const guidance = getActionErrorGuidance(task);
+        const showDetails = () => {
+            notification.destroy(key);
+            openDetail(task.id);
+        };
         notification.error({
             key,
-            message: t("{0}失败", [actionLabel(task.action, task.label)]),
-            description: firstLine(task.error, 120),
-            actions: <Button size="small" onClick={() => {
-                notification.destroy(key);
-                openDetail(task.id);
-            }}>{t("查看详情")}</Button>,
-            duration: 6,
+            message: guidance?.title ?? t("{0}失败", [actionLabel(task.action, task.label)]),
+            description: guidance
+                ? <ActionErrorHelp task={task} showTitle={false} onDetails={showDetails}/>
+                : firstLine(task.error, 120),
+            actions: guidance ? undefined : <Button size="small" onClick={showDetails}>{t("查看详情")}</Button>,
+            duration: guidance ? 0 : 6,
         });
         return;
     }
@@ -114,6 +120,7 @@ export async function runQuickAction(item: QuickAction, ctx: RunContext): Promis
         icon: item.icon,
         kind: meta.kind,
         packageName: meta.needsPackage ? ctx.packageName : '',
+        deviceId: ctx.deviceId,
         deviceName: ctx.deviceName,
     });
 

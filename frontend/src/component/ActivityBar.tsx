@@ -2,6 +2,7 @@ import {actionLabel} from '../data/quickActions';
 import {t, useLocale} from '../i18n';
 import {useActionTaskStore, elapsedMs, formatElapsed, isActive, ActionTask} from '../store/actionTaskStore';
 import {useNow} from '../hooks/useNow';
+import {getActionErrorGuidance} from '../actions/actionErrors';
 
 const STAGE_TEXT = (): Record<string, string> => ({
     dialog: t("等待选择文件"),
@@ -11,6 +12,8 @@ const STAGE_TEXT = (): Record<string, string> => ({
 
 function summary(task: ActionTask): string {
     if (task.status === 'canceled') return t("已取消");
+    const guidance = getActionErrorGuidance(task);
+    if (guidance) return guidance.summary;
     const text = (task.status === 'error' ? task.error : task.output).trim().split('\n')[0] ?? '';
     return text.length > 80 ? `${text.slice(0, 80)}…` : text;
 }

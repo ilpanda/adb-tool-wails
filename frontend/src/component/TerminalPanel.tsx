@@ -8,6 +8,8 @@ import {SaveFile} from '../../wailsjs/go/main/App';
 import {ActionTask, elapsedMs, formatElapsed, isActive, useActionTaskStore} from '../store/actionTaskStore';
 import {useNow} from '../hooks/useNow';
 import {Eyebrow} from './PageHeader';
+import {getActionErrorGuidance} from '../actions/actionErrors';
+import {ActionErrorHelp} from './ActionErrorHelp';
 
 type Filter = 'all' | 'error';
 
@@ -42,6 +44,7 @@ function TaskRow({task, now, defaultOpen}: { task: ActionTask; now: number; defa
     const status = STATUS_ICON[task.status];
     const active = isActive(task);
     const body = task.status === 'error' || task.status === 'canceled' ? task.error : task.output;
+    const guidance = getActionErrorGuidance(task);
 
     useEffect(() => {
         if (task.status === 'error') setOpen(true);
@@ -85,6 +88,10 @@ function TaskRow({task, now, defaultOpen}: { task: ActionTask; now: number; defa
                     )}
                     {active ? (
                         <div className="text-faint">{STAGE_TEXT()[task.status]}</div>
+                    ) : guidance ? (
+                        <div className="rounded-md border border-error-soft bg-elevated p-3">
+                            <ActionErrorHelp task={task} onDetails={() => openDetail(task.id)}/>
+                        </div>
                     ) : body ? (
                         <div className="group/out relative">
                             <pre className={`m-0 max-h-72 overflow-auto whitespace-pre-wrap break-all rounded-md border px-3 py-2 ${

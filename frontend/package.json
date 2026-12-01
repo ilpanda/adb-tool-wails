@@ -7,7 +7,8 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
-    "test:i18n": "node scripts/test-i18n.cjs"
+    "test:i18n": "node scripts/test-i18n.cjs",
+    "test:actions": "node scripts/test-action-errors.cjs"
   },
   "dependencies": {
     "@fortawesome/fontawesome-free": "7.0.0",

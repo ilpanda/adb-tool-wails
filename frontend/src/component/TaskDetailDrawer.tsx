@@ -8,6 +8,8 @@ import {useNow} from '../hooks/useNow';
 import {revealLocalPath} from '../actions/runQuickAction';
 import {Eyebrow} from './PageHeader';
 import {iconClass} from '../data/quickActions';
+import {getActionErrorGuidance} from '../actions/actionErrors';
+import {ActionErrorHelp} from './ActionErrorHelp';
 
 const STATUS_PILL = (): Record<string, {text: string; className: string}> => ({
     dialog: {text: t("等待选择文件"), className: 'bg-link-soft text-link-deep'},
@@ -43,6 +45,7 @@ function TaskDetailDrawer() {
     const task = tasks.find(item => item.id === detailTaskId);
     const now = useNow(task ? isActive(task) : false, 200);
     const pill = task ? STATUS_PILL()[task.status] : undefined;
+    const guidance = task ? getActionErrorGuidance(task) : undefined;
 
     return (
         <Drawer
@@ -91,9 +94,15 @@ function TaskDetailDrawer() {
                                 </Block>
                             )}
 
+                            {guidance && (
+                                <div className="mb-5 rounded-md border border-error-soft bg-error-soft/30 p-4">
+                                    <ActionErrorHelp task={task}/>
+                                </div>
+                            )}
+
                             {task.error && (
                                 <Block
-                                    title={task.status === 'canceled' ? 'Canceled' : 'Error'}
+                                    title={guidance ? t("原始错误") : task.status === 'canceled' ? 'Canceled' : 'Error'}
                                     action={<Button type="text" size="small" icon={<CopyOutlined/>} onClick={() => copy(task.error, t("已复制错误信息"))}/>}
                                 >
                                     <pre className={`m-0 max-h-[40vh] overflow-auto whitespace-pre-wrap break-all rounded-lg border px-4 py-3 font-mono text-[12px] leading-5 ${
@@ -104,7 +113,7 @@ function TaskDetailDrawer() {
                                 </Block>
                             )}
 
-                            {task.output && !task.localPath && (
+                            {task.output && !task.localPath && task.output.trim() !== task.error.trim() && (
                                 <Block
                                     title="Result"
                                     action={<Button type="text" size="small" icon={<CopyOutlined/>} onClick={() => copy(task.output, t("已复制结果"))}/>}

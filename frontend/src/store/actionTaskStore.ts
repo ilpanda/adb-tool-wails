@@ -11,6 +11,7 @@ export interface ActionTask {
     icon: string;
     kind: ActionKind;
     packageName: string;
+    deviceId: string;
     deviceName: string;
     status: TaskStatus;
     createdAt: number;
@@ -40,7 +41,7 @@ interface ActionTaskStore {
     tasks: ActionTask[];
     panelOpen: boolean;
     detailTaskId: string | null;
-    addTask: (task: Pick<ActionTask, 'id' | 'action' | 'label' | 'icon' | 'kind' | 'packageName' | 'deviceName'>) => void;
+    addTask: (task: Pick<ActionTask, 'id' | 'action' | 'label' | 'icon' | 'kind' | 'packageName' | 'deviceId' | 'deviceName'>) => void;
     setStage: (id: string, stage: string) => void;
     finishTask: (id: string, result: TaskResult) => void;
     acknowledge: (id: string) => void;
