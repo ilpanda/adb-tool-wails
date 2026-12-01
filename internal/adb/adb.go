@@ -45,11 +45,16 @@ func ShellCommand(adbPath string, deviceId string, shellCmd string) string {
 }
 
 func Exec(cmd string) types.ExecResult {
-	res, err := util.Exec(cmd, true, nil)
+	res, err := util.Exec(cmd, false, nil)
+	res = strings.TrimSpace(res)
 	if err != nil {
-		return types.NewExecResultFromError(cmd, "", err)
+		message := res
+		if message == "" {
+			message = err.Error()
+		}
+		return types.NewExecResultFromString(cmd, res, message)
 	}
-	return types.NewExecResultSuccess(cmd, strings.TrimSpace(res))
+	return types.NewExecResultSuccess(cmd, res)
 }
 
 func ExecAll(cmds ...string) types.ExecResult {

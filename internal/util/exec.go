@@ -24,36 +24,27 @@ func Exec(command string, ignoreError bool, exitWhen func(string) bool) (string,
 	stdoutStr := normalizeCommandOutput(stdout.Bytes())
 	stderrStr := normalizeCommandOutput(stderr.Bytes())
 
-	if stdoutStr != "" && stderrStr == "" {
-		return stdoutStr, nil
-	}
-
-	// stdout 有内容但 stderr 也有内容 → 合并打印
+	output := stdoutStr
 	if stdoutStr != "" && stderrStr != "" {
-		if strings.HasSuffix(stdoutStr, "\n") {
-			return stdoutStr + stderrStr, nil
+		if !strings.HasSuffix(output, "\n") {
+			output += "\n"
 		}
-		return stdoutStr + "\n" + stderrStr, nil
+		output += stderrStr
+	} else if stderrStr != "" {
+		output = stderrStr
 	}
 
-	if stderrStr != "" {
-		shouldExit := false
-
-		if exitWhen != nil {
-			shouldExit = exitWhen(stderrStr)
-		}
-
-		if shouldExit || !ignoreError {
-			Log(stderrStr)
-			return "", fmt.Errorf("%s", strings.TrimSpace(stderrStr))
-		}
-	}
-
+	// 输出不代表成功；保留失败退出码和完整输出供调用方展示。
 	if err != nil && !ignoreError {
-		return "", err
+		return output, err
 	}
 
-	return stderrStr, nil
+	// stderr 也可能只是 adb daemon 的启动信息，不能单凭输出通道判失败。
+	if stderrStr != "" && exitWhen != nil && exitWhen(stderrStr) {
+		return output, fmt.Errorf("%s", strings.TrimSpace(stderrStr))
+	}
+
+	return output, nil
 }
 
 func ExecBackground(command string) error {

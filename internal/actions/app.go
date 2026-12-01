@@ -115,7 +115,16 @@ func KillApp(param adb.ExecuteParams) types.ExecResult {
 
 func ClearApp(param adb.ExecuteParams) types.ExecResult {
 	cmd := adb.ShellCommand(param.AdbPath, param.DeviceId, fmt.Sprintf("pm clear %s", param.PackageName))
-	return execCmd(cmd)
+	result := execCmd(cmd)
+	// 部分设备即使返回异常或 Failed，adb 的退出码仍为 0。
+	// pm clear 必须明确返回 Success，才认为数据清除成功。
+	if result.Error == "" && strings.TrimSpace(result.Res) != "Success" {
+		result.Error = result.Res
+		if result.Error == "" {
+			result.Error = i18n.T("未收到清除数据成功的确认")
+		}
+	}
+	return result
 }
 
 // 定义危险权限列表（Android 常见的运行时权限）

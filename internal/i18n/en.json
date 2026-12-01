@@ -1,4 +1,5 @@
 {
+  "未收到清除数据成功的确认": "No confirmation that app data was cleared successfully",
   "无法加载本地历史": "Could not load local history",
   "\nOTA 版本号: %s": "\nOTA build: %s",
   "\n卸载：\n": "\nUninstall:\n",

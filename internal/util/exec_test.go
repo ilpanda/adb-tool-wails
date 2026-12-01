@@ -44,3 +44,26 @@ func TestQuoteHostArgExec(t *testing.T) {
 		t.Fatalf("out=%q err=%v", out, err)
 	}
 }
+
+func TestExecErrorPolicy(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("commands use POSIX shell syntax")
+	}
+	for _, tc := range []struct {
+		name        string
+		ignoreError bool
+		exitWhen    func(string) bool
+		wantError   bool
+	}{
+		{name: "report exit status", wantError: true},
+		{name: "explicitly ignore exit status", ignoreError: true},
+		{name: "stderr predicate overrides ignore", ignoreError: true, exitWhen: func(s string) bool { return strings.Contains(s, "warning") }, wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := Exec("printf 'output'; printf 'warning' >&2; exit 1", tc.ignoreError, tc.exitWhen)
+			if out != "output\nwarning" || (err != nil) != tc.wantError {
+				t.Fatalf("output=%q error=%v", out, err)
+			}
+		})
+	}
+}
