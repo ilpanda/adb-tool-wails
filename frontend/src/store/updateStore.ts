@@ -4,8 +4,6 @@ import {create} from 'zustand';
 import {CheckUpdate, DownloadUpdate} from '../../wailsjs/go/main/App';
 import {update} from '../../wailsjs/go/models';
 
-const DISMISSED_KEY = 'update_dismissed_version';
-
 interface UpdateStore {
     info: update.Info | null;
     checking: boolean;
@@ -14,8 +12,6 @@ interface UpdateStore {
     check: () => Promise<update.Info | null>;
     download: () => Promise<void>;
     setStatus: (status: update.Status) => void;
-    dismissedVersion: () => string;
-    dismiss: (version: string) => void;
 }
 
 export const useUpdateStore = create<UpdateStore>((set, get) => ({
@@ -46,22 +42,6 @@ export const useUpdateStore = create<UpdateStore>((set, get) => ({
     },
 
     setStatus: (status) => set({status}),
-
-    dismissedVersion: () => {
-        try {
-            return localStorage.getItem(DISMISSED_KEY) || '';
-        } catch {
-            return '';
-        }
-    },
-
-    dismiss: (version) => {
-        try {
-            localStorage.setItem(DISMISSED_KEY, version);
-        } catch {
-            // 存储不可用时下次启动仍会提示
-        }
-    },
 }));
 
 // downloadPercent 下载进度百分比
