@@ -1,5 +1,11 @@
 package types
 
+type PackageChange struct {
+	DeviceId    string `json:"deviceId"`
+	PackageName string `json:"packageName,omitempty"`
+	Action      string `json:"action"` // "installed", "removed", or "reconcile"
+}
+
 type ExecResult struct {
 	Cmd   string `json:"cmd"`
 	Res   string `json:"res"`
@@ -7,7 +13,8 @@ type ExecResult struct {
 	// Canceled 表示用户主动取消（如关闭了文件选择框），不算失败
 	Canceled bool `json:"canceled,omitempty"`
 	// LocalPath 为导出类操作保存到本机的文件或目录
-	LocalPath string `json:"localPath,omitempty"`
+	LocalPath     string         `json:"localPath,omitempty"`
+	PackageChange *PackageChange `json:"packageChange,omitempty"`
 }
 
 func NewExecResultCanceled(cmd string, msg string) ExecResult {

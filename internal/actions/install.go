@@ -64,6 +64,7 @@ func InstallApkFile(param adb.ExecuteParams, filePath string) types.ExecResult {
 	}
 
 	installer := apkInstaller{
+		deviceID:    param.DeviceId,
 		run:         func(args ...string) types.ExecResult { return runAPKCommand(param, args...) },
 		readPackage: readAPKPackage,
 		confirm: func(packageName string) (bool, error) {
@@ -101,6 +102,7 @@ func InstallApkFile(param adb.ExecuteParams, filePath string) types.ExecResult {
 }
 
 type apkInstaller struct {
+	deviceID    string
 	run         func(...string) types.ExecResult
 	readPackage func(string) (string, error)
 	confirm     func(string) (bool, error)
@@ -109,6 +111,14 @@ type apkInstaller struct {
 func (i apkInstaller) install(filePath string) types.ExecResult {
 	result := i.run("install", "-d", "-t", filePath)
 	if !strings.Contains(result.Error+"\n"+result.Res, versionDowngradeError) {
+		if result.Error == "" {
+			packageName, err := i.readPackage(filePath)
+			result.PackageChange = &types.PackageChange{DeviceId: i.deviceID, Action: "reconcile"}
+			if err == nil && apkPackagePattern.MatchString(packageName) {
+				result.PackageChange.PackageName = packageName
+				result.PackageChange.Action = "installed"
+			}
+		}
 		return result
 	}
 	// 即使 ADB 仅在输出中报告失败，也必须把失败返回给前端。
@@ -143,8 +153,10 @@ func (i apkInstaller) install(filePath string) types.ExecResult {
 	retry := i.run("install", "-d", "-t", filePath)
 	retry.Cmd = commands + "\n" + retry.Cmd
 	retry.Res = output + i18n.T("\n重新安装：\n") + retry.Res
+	retry.PackageChange = &types.PackageChange{DeviceId: i.deviceID, PackageName: packageName, Action: "installed"}
 	if retry.Error != "" {
 		retry.Error = i18n.T("原应用已卸载，但重新安装失败：") + retry.Error
+		retry.PackageChange.Action = "removed"
 	}
 	return retry
 }
@@ -152,9 +164,7 @@ func (i apkInstaller) install(filePath string) types.ExecResult {
 // 使用参数列表执行，避免 APK 路径中的空格或特殊字符被 shell 解释。
 // 安装和卸载独立检查退出码与输出，不改变其他快捷操作的执行行为。
 func runAPKCommand(param adb.ExecuteParams, args ...string) types.ExecResult {
-	if param.DeviceId != "" {
-		args = append([]string{"-s", param.DeviceId}, args...)
-	}
+	args = param.Args(args...)
 	parts := append([]string{param.AdbPath}, args...)
 	for n, part := range parts {
 		parts[n] = strconv.Quote(part)
@@ -171,7 +181,8 @@ func runAPKCommand(param adb.ExecuteParams, args ...string) types.ExecResult {
 		}
 		return types.NewExecResultFromString(command, res, message)
 	}
-	if strings.Contains(res, "Failure [") || strings.Contains(res, "INSTALL_FAILED_") || strings.HasPrefix(res, "Failure") {
+	if strings.Contains(res, "Failure [") || strings.Contains(res, "INSTALL_FAILED_") ||
+		strings.Contains(res, "DELETE_FAILED_") || strings.HasPrefix(res, "Failure") {
 		return types.NewExecResultFromString(command, res, res)
 	}
 	return types.NewExecResultSuccess(command, res)

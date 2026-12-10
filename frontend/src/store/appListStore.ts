@@ -1,7 +1,7 @@
-// store/appListStore.ts
-import { create } from 'zustand';
-import { CancelApplicationListLoading, GetApplicationListWithProgress } from '../../wailsjs/go/main/App';
-import { EventsOn } from '../../wailsjs/runtime/runtime';
+import {create} from 'zustand';
+import {CancelApplicationListLoading, GetApplicationListWithProgress, GetPackageInfos} from '../../wailsjs/go/main/App';
+import {EventsOn} from '../../wailsjs/runtime/runtime';
+import {usePackageListStore} from './packageListStore';
 
 export interface PackageInfo {
     packageName: string;
@@ -29,235 +29,279 @@ export interface ProgressInfo {
     completed: boolean;
 }
 
-// 加载中途推送的一批结果（app-list-batch 事件）
-interface AppListBatch {
+interface ListEvent {
     deviceId: string;
-    apps: PackageInfo[];
+    requestId: string;
 }
 
-// cached：直接用缓存；loaded：新加载完成；canceled：被取消或被新的加载取代
 export type LoadResult =
-    | { status: 'cached' | 'loaded'; count: number }
-    | { status: 'canceled' }
-    | { status: 'error'; error: string };
+    | {status: 'cached' | 'loaded'; count: number}
+    | {status: 'canceled'}
+    | {status: 'error'; error: string};
 
 interface AppListStore {
-    // 应用列表数据（按设备ID缓存）
     appListCache: Map<string, PackageInfo[]>;
-
-    // 当前显示的应用列表
+    fullLoadedDevices: Set<string>;
     apps: PackageInfo[];
-
-    // 加载状态
     isLoading: boolean;
-
-    // apps 是否为正在分批加载中的不完整列表（列表为空时开始的加载会边加载边显示）
     partial: boolean;
-
-    // 进度信息
     progress: ProgressInfo | null;
-
-    // 当前已加载的设备ID
     loadedDeviceId: string;
-
-    // Actions
-    // 加载指定设备的应用列表：有缓存直接用；同一设备已在加载时复用同一次加载（页面与后台预加载共享）
-    load: (deviceId: string, options?: { force?: boolean }) => Promise<LoadResult>;
-    // 取消正在进行的加载
-    cancel: () => void;
-    setApps: (deviceId: string, apps: PackageInfo[]) => void;
-    // 卸载后从缓存与当前列表中移除
+    load: (deviceId: string, options?: {force?: boolean}) => Promise<LoadResult>;
+    upsertApp: (deviceId: string, app: PackageInfo) => void;
     removeApp: (deviceId: string, packageName: string) => void;
-    getAppsFromCache: (deviceId: string) => PackageInfo[] | null;
-    setLoading: (loading: boolean) => void;
-    setProgress: (progress: ProgressInfo | null) => void;
-    clearCache: (deviceId?: string) => void;
-    clearAll: () => void;
+    refreshPackage: (deviceId: string, packageName: string) => Promise<void>;
+    reconcile: (deviceId: string) => Promise<void>;
+    clearCache: (deviceId: string) => void;
+    deviceRevision: (deviceId: string) => number;
 }
 
-// 生成缓存 key（按设备序列号区分）
-const getCacheKey = (deviceId: string) => deviceId || '_default_';
-
-// 加载由 store 持有，离开应用列表页面后继续在后台完成。
-// streamed：已收到的分批结果；为 null 表示这次加载不分批显示（刷新时保留旧列表，完成后整体替换）
-let inflight: {
-    deviceId: string;
-    token: object;
+interface FullLoad extends ListEvent {
     promise: Promise<LoadResult>;
-    streamed: PackageInfo[] | null;
-    seen: Set<string>;
-} | null = null;
+    apps: Map<string, PackageInfo>;
+    changes: Map<string, PackageInfo | null>;
+    streamed: boolean;
+    progress: ProgressInfo | null;
+}
+
+interface Reconciliation {
+    promise: Promise<void>;
+    trailing: boolean;
+}
+
+let inflight: FullLoad | undefined;
+let pendingCancel: Promise<void> | undefined;
 let eventsSubscribed = false;
+let requestSequence = 0;
+const requestPrefix = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+const reconciliations = new Map<string, Reconciliation>();
+const detailRequests = new Map<string, Map<string, object>>();
+const deviceRevisions = new Map<string, number>();
 
-export const useAppListStore = create<AppListStore>((set, get) => ({
-    appListCache: new Map(),
-    apps: [],
-    isLoading: false,
-    partial: false,
-    progress: null,
-    loadedDeviceId: '',
+function matches(event: ListEvent, current: FullLoad | undefined): current is FullLoad {
+    return current?.deviceId === event.deviceId && current.requestId === event.requestId;
+}
 
-    load: (deviceId, options = {}) => {
-        if (!eventsSubscribed) {
-            eventsSubscribed = true;
-            EventsOn('app-list-progress', (progress: ProgressInfo) => {
-                if (inflight) set({ progress });
-            });
-            EventsOn('app-list-batch', (batch: AppListBatch) => {
-                const current = inflight;
-                if (!current?.streamed || current.deviceId !== batch.deviceId) return;
-                // 去重：被取消的上一次加载可能还有事件在途
-                const fresh = (batch.apps ?? []).filter(app => !current.seen.has(app.packageName));
-                if (fresh.length === 0) return;
-                fresh.forEach(app => current.seen.add(app.packageName));
-                current.streamed.push(...fresh);
-                // 用户已切到其他设备的列表时只记录，切回来再显示
-                if (get().loadedDeviceId === batch.deviceId) {
-                    set({ apps: [...current.streamed] });
-                }
-            });
-        }
+function mergeApps(apps: ReadonlyMap<string, PackageInfo>, changes: FullLoad['changes']): PackageInfo[] {
+    const merged = new Map(apps);
+    for (const [name, app] of changes) {
+        if (app) merged.set(name, app);
+        else merged.delete(name);
+    }
+    return [...merged.values()];
+}
 
-        const cached = get().getAppsFromCache(deviceId);
-        if (!options.force && cached && cached.length > 0) {
-            if (get().loadedDeviceId !== deviceId) {
-                set({ apps: cached, loadedDeviceId: deviceId, partial: false });
-            }
-            return Promise.resolve({ status: 'cached', count: cached.length });
-        }
-        if (inflight && inflight.deviceId === deviceId) {
-            // 切回仍在加载的设备：先显示已收到的部分
-            if (get().loadedDeviceId !== deviceId) {
-                const streamed = inflight.streamed;
-                set({ apps: streamed ? [...streamed] : [], loadedDeviceId: deviceId, partial: true });
-            }
-            return inflight.promise;
-        }
+function patchApps(apps: PackageInfo[], packageName: string, app: PackageInfo | null): PackageInfo[] {
+    const index = apps.findIndex(item => item.packageName === packageName);
+    if (index === -1) return app ? [...apps, app] : apps;
+    return app ? apps.map((item, i) => i === index ? app : item) : apps.filter((_, i) => i !== index);
+}
 
-        // 当前没有显示这台设备的列表（或列表为空）时边加载边显示；已有列表时保留旧列表，完成后整体替换
+export const useAppListStore = create<AppListStore>((set, get) => {
+    function mutate(deviceId: string, packageName: string, app: PackageInfo | null) {
+        detailRequests.get(deviceId)?.delete(packageName);
+        if (inflight?.deviceId === deviceId) inflight.changes.set(packageName, app);
         const state = get();
-        const streaming = state.loadedDeviceId !== deviceId || state.apps.length === 0;
-        // 后端开始新的加载时会自动取消上一次
+        const cached = state.appListCache.get(deviceId);
+        const updated = patchApps(cached ?? [], packageName, app);
+        const showing = state.loadedDeviceId === deviceId;
         set({
-            isLoading: true,
-            partial: streaming,
-            progress: null,
-            ...(streaming ? { apps: [], loadedDeviceId: deviceId } : {}),
+            ...(updated !== cached && (app || cached)
+                ? {appListCache: new Map(state.appListCache).set(deviceId, updated)} : {}),
+            ...(showing ? {apps: patchApps(state.apps, packageName, app)} : {}),
         });
-        // 用独立的 token 判断这次加载是否仍是当前加载（被取消或被新的加载取代后不再写入状态）
+    }
+
+    // A watch event, a newer detail query or a disconnect can invalidate a response
+    // while it is in flight. Return only names for which this query is still current.
+    async function fetchDetails(deviceId: string, names: string[]) {
+        const requests = detailRequests.get(deviceId) ?? new Map<string, object>();
+        detailRequests.set(deviceId, requests);
         const token = {};
-        const promise: Promise<LoadResult> = (async () => {
-            try {
-                const result = (await GetApplicationListWithProgress(deviceId)) ?? [];
-                if (inflight?.token !== token) return { status: 'canceled' } as const;
-                get().setApps(deviceId, result as PackageInfo[]);
-                return { status: 'loaded', count: result.length } as const;
-            } catch (error: any) {
-                const errorStr = error?.toString() || '';
-                // 已被本窗口的新加载取代：状态由新加载负责
-                if (inflight?.token !== token) return { status: 'canceled' } as const;
-                // 仍是当前加载却出错或被取消（例如开发模式下浏览器与原生窗口共用后端，另一窗口的加载会取消这次），
-                // 复位加载状态，否则进度条会一直停在被取消时的位置。
-                // 分批显示的不完整列表不保留，避免被当成完整结果
-                set(s => ({
-                    isLoading: false,
-                    progress: null,
-                    partial: false,
-                    apps: s.partial ? (s.getAppsFromCache(deviceId) ?? []) : s.apps,
-                }));
-                if (errorStr.includes('cancel') || errorStr.includes('context')) {
-                    return { status: 'canceled' } as const;
-                }
-                return { status: 'error', error: errorStr } as const;
-            } finally {
-                if (inflight?.token === token) inflight = null;
+        for (const name of names) requests.set(name, token);
+        let apps: PackageInfo[] = [];
+        try {
+            apps = (await GetPackageInfos(deviceId, names)) ?? [];
+        } catch {
+            // Package membership can still be verified without Aya.
+        }
+        if (detailRequests.get(deviceId) !== requests) return [];
+        const current = names.filter(name => requests.get(name) === token);
+        const details = new Map(apps.map(app => [app.packageName, app]));
+        for (const name of current) {
+            const app = details.get(name);
+            if (app) {
+                get().upsertApp(deviceId, app);
+                usePackageListStore.getState().addPackage(deviceId, name);
+            } else {
+                requests.delete(name);
             }
-        })();
-        inflight = { deviceId, token, promise, streamed: streaming ? [] : null, seen: new Set() };
-        return promise;
-    },
+        }
+        if (!requests.size) detailRequests.delete(deviceId);
+        return current.filter(name => !details.has(name));
+    }
 
-    cancel: () => {
-        if (!inflight) return;
-        inflight = null;
-        set(s => ({
-            isLoading: false,
-            progress: null,
-            partial: false,
-            apps: s.partial ? (s.getAppsFromCache(s.loadedDeviceId) ?? []) : s.apps,
-        }));
-        CancelApplicationListLoading().catch(() => {});
-    },
+    async function reconcileOnce(deviceId: string, request: Reconciliation) {
+        const packageStore = usePackageListStore.getState();
+        await packageStore.fetchPackages(deviceId, {strict: true});
+        const packages = usePackageListStore.getState().packagesByDevice[deviceId];
+        if (reconciliations.get(deviceId) !== request || !packages) return;
+        const installed = new Set(packages);
+        const state = get();
+        const cached = state.appListCache.get(deviceId) ?? [];
+        const current = inflight?.deviceId === deviceId ? inflight : undefined;
+        const known = new Set([
+            ...cached.map(app => app.packageName),
+            ...(current?.apps.keys() ?? []),
+            ...(current?.changes.keys() ?? []),
+            ...(detailRequests.get(deviceId)?.keys() ?? []),
+        ]);
+        for (const name of known) {
+            if (!installed.has(name)) state.removeApp(deviceId, name);
+        }
+        if (state.fullLoadedDevices.has(deviceId)) {
+            const cachedNames = new Set(cached.map(app => app.packageName));
+            const missing = packages.filter(name => !cachedNames.has(name) && !detailRequests.get(deviceId)?.has(name));
+            if (missing.length) await fetchDetails(deviceId, missing);
+        }
+    }
 
-    setApps: (deviceId, apps) => {
-        const cacheKey = getCacheKey(deviceId);
-        set((state) => {
-            const newCache = new Map(state.appListCache);
-            newCache.set(cacheKey, apps);
-            // 加载期间用户切到了其他设备时只写缓存，不替换当前显示的列表
-            const showing = state.loadedDeviceId === deviceId || state.loadedDeviceId === '';
-            return {
-                appListCache: newCache,
-                ...(showing ? { apps, loadedDeviceId: deviceId, partial: false } : {}),
-                isLoading: false,
-                progress: null,
-            };
-        });
-    },
-
-    removeApp: (deviceId, packageName) => {
-        set((state) => {
-            const cacheKey = getCacheKey(deviceId);
-            const newCache = new Map(state.appListCache);
-            const cached = newCache.get(cacheKey);
-            if (cached) newCache.set(cacheKey, cached.filter(app => app.packageName !== packageName));
-            return {
-                appListCache: newCache,
-                apps: state.loadedDeviceId === deviceId ? state.apps.filter(app => app.packageName !== packageName) : state.apps,
-            };
-        });
-    },
-
-    getAppsFromCache: (deviceId) => {
-        const cacheKey = getCacheKey(deviceId);
-        return get().appListCache.get(cacheKey) || null;
-    },
-
-    setLoading: (loading) => set({ isLoading: loading }),
-
-    setProgress: (progress) => set({ progress }),
-
-    clearCache: (deviceId) => {
-        set((state) => {
-            const newCache = new Map(state.appListCache);
-            if (deviceId !== undefined) {
-                // 清除指定设备的缓存
-                newCache.delete(getCacheKey(deviceId));
-                // 如果清除的是当前显示的设备，也清空 apps
-                if (state.loadedDeviceId === deviceId) {
-                    return {
-                        appListCache: newCache,
-                        apps: [],
-                        loadedDeviceId: '',
-                    };
-                }
-                return { appListCache: newCache };
-            }
-            // 清除所有缓存
-            return {
-                appListCache: new Map(),
-                apps: [],
-                loadedDeviceId: '',
-            };
-        });
-    },
-
-    clearAll: () => set({
+    return {
         appListCache: new Map(),
+        fullLoadedDevices: new Set(),
         apps: [],
         isLoading: false,
         partial: false,
         progress: null,
         loadedDeviceId: '',
-    }),
-}));
+
+        load: (deviceId, options = {}) => {
+            if (!eventsSubscribed) {
+                EventsOn('app-list-progress', (event: ListEvent & ProgressInfo) => {
+                    if (!matches(event, inflight)) return;
+                    inflight.progress = event;
+                    if (get().loadedDeviceId === event.deviceId) set({progress: event});
+                });
+                EventsOn('app-list-batch', (event: ListEvent & {apps: PackageInfo[]}) => {
+                    if (!matches(event, inflight)) return;
+                    for (const app of event.apps ?? []) inflight.apps.set(app.packageName, app);
+                    if (inflight.streamed && get().loadedDeviceId === event.deviceId) {
+                        set({apps: mergeApps(inflight.apps, inflight.changes)});
+                    }
+                });
+                eventsSubscribed = true;
+            }
+
+            const state = get();
+            const cached = state.appListCache.get(deviceId) ?? [];
+            const full = state.fullLoadedDevices.has(deviceId);
+            if (inflight?.deviceId === deviceId) {
+                const {streamed, apps, changes, progress} = inflight;
+                if (state.loadedDeviceId !== deviceId) {
+                    set({loadedDeviceId: deviceId, apps: streamed ? mergeApps(apps, changes) : cached,
+                        partial: streamed, isLoading: true, progress});
+                }
+                return inflight.promise;
+            }
+            if (!options.force && full) {
+                if (state.loadedDeviceId !== deviceId) {
+                    set({apps: cached, loadedDeviceId: deviceId, partial: false, isLoading: false, progress: null});
+                }
+                return Promise.resolve({status: 'cached', count: cached.length});
+            }
+
+            const requestId = `${requestPrefix}-${++requestSequence}`;
+            const streamed = !full;
+            const promise = Promise.resolve().then(async (): Promise<LoadResult> => {
+                // The legacy cancel binding targets the current backend load. Let
+                // a disconnect's cancellation finish before submitting a new load.
+                if (pendingCancel) await pendingCancel;
+                if (inflight !== current) return {status: 'canceled'};
+                try {
+                    const result = (await GetApplicationListWithProgress(deviceId, requestId)) ?? [];
+                    if (inflight !== current) return {status: 'canceled'};
+                    const apps = mergeApps(new Map(result.map(app => [app.packageName, app])), current.changes);
+                    inflight = undefined;
+                    const state = get();
+                    set({appListCache: new Map(state.appListCache).set(deviceId, apps),
+                        fullLoadedDevices: new Set(state.fullLoadedDevices).add(deviceId),
+                        ...(state.loadedDeviceId === deviceId ? {apps, isLoading: false, partial: false, progress: null} : {}),
+                    });
+                    // Use the authoritative package enumeration so an Aya detail failure
+                    // cannot remove a valid target. Also check changes during the load.
+                    void get().reconcile(deviceId);
+                    return {status: 'loaded', count: apps.length};
+                } catch (error) {
+                    if (inflight !== current) return {status: 'canceled'};
+                    inflight = undefined;
+                    const state = get();
+                    if (state.loadedDeviceId === deviceId) {
+                        set({isLoading: false, partial: false, progress: null, apps: state.appListCache.get(deviceId) ?? []});
+                    }
+                    const text = String(error);
+                    return /cancel|context/i.test(text) ? {status: 'canceled'} : {status: 'error', error: text};
+                }
+            });
+            const current: FullLoad = {deviceId, requestId, promise, apps: new Map(cached.map(app => [app.packageName, app])),
+                changes: new Map(), streamed, progress: null};
+            inflight = current;
+            set({apps: cached, loadedDeviceId: deviceId, isLoading: true, partial: streamed, progress: null});
+            return promise;
+        },
+
+        upsertApp: (deviceId, app) => mutate(deviceId, app.packageName, app),
+        removeApp: (deviceId, name) => mutate(deviceId, name, null),
+
+        refreshPackage: async (deviceId, name) => {
+            if ((await fetchDetails(deviceId, [name])).length) await get().reconcile(deviceId);
+        },
+
+        reconcile: (deviceId) => {
+            const running = reconciliations.get(deviceId);
+            if (running) {
+                running.trailing = true;
+                return running.promise;
+            }
+            const promise = Promise.resolve().then(async () => {
+                do {
+                    request.trailing = false;
+                    if (reconciliations.get(deviceId) !== request) return;
+                    try {
+                        await reconcileOnce(deviceId, request);
+                    } catch {
+                        // Keep the last successful snapshot on transport errors.
+                    }
+                } while (request.trailing);
+            }).finally(() => {
+                if (reconciliations.get(deviceId) === request) reconciliations.delete(deviceId);
+            });
+            const request = {promise, trailing: false};
+            reconciliations.set(deviceId, request);
+            return promise;
+        },
+
+        deviceRevision: deviceId => deviceRevisions.get(deviceId) ?? 0,
+
+        clearCache: (deviceId) => {
+            deviceRevisions.set(deviceId, get().deviceRevision(deviceId) + 1);
+            reconciliations.delete(deviceId);
+            detailRequests.delete(deviceId);
+            if (inflight?.deviceId === deviceId) {
+                inflight = undefined;
+                const cancellation = (pendingCancel ?? Promise.resolve())
+                    .then(() => CancelApplicationListLoading()).catch(() => {});
+                pendingCancel = cancellation;
+                void cancellation.then(() => {
+                    if (pendingCancel === cancellation) pendingCancel = undefined;
+                });
+            }
+            const state = get();
+            const appListCache = new Map(state.appListCache);
+            const fullLoadedDevices = new Set(state.fullLoadedDevices);
+            appListCache.delete(deviceId);
+            fullLoadedDevices.delete(deviceId);
+            set({appListCache, fullLoadedDevices, ...(state.loadedDeviceId === deviceId
+                ? {apps: [], loadedDeviceId: '', progress: null, isLoading: false, partial: false} : {})});
+        },
+    };
+});

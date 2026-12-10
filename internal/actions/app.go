@@ -6,9 +6,13 @@ import (
 	"adb-tool-wails/internal/i18n"
 	"adb-tool-wails/internal/types"
 	"adb-tool-wails/internal/util"
+	"bytes"
+	"context"
 	"fmt"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/wailsapp/wails/v2/pkg/runtime"
@@ -385,26 +389,80 @@ func getRequestedPermissions(lines []string) []string {
 }
 
 func GetAllPackages(param adb.ExecuteParams) types.ExecResult {
-	cmd := adb.ShellCommand(param.AdbPath, param.DeviceId, "pm list packages")
-	execResult := execCmd(cmd)
-	var packages []string
-	if execResult.Error != "" {
-		return types.NewExecResultErrorString(cmd, execResult.Error)
-	}
-	split := strings.Split(execResult.Res, "\n")
-	for _, packageName := range split {
-		packageName = strings.TrimSpace(packageName)
-		if packageName != "" {
-			packageName := strings.TrimPrefix(packageName, "package:")
-			packages = append(packages, packageName)
-		}
+	packages, cmd, err := listInstalledPackages(param)
+	if err != nil {
+		return types.NewExecResultError(cmd, err)
 	}
 	return types.NewExecResultSuccess(cmd, strings.Join(packages, "\n"))
 }
 
+// ListInstalledPackages returns the sorted, unique installed package names for user 0.
+// Legacy versions of pm that reject --user are queried with their default behavior.
+func ListInstalledPackages(param adb.ExecuteParams) ([]string, error) {
+	packages, _, err := listInstalledPackages(param)
+	return packages, err
+}
+
+var unsupportedPackageListUser = regexp.MustCompile(`(?im)^[ \t]*(?:error:[ \t]*)?(?:unknown|unsupported|unrecognized|invalid)[ \t]+(?:option|argument)[ \t]*:?[ \t]*["']?--user(?:[\s"']|$)`)
+
+func listInstalledPackages(param adb.ExecuteParams) ([]string, string, error) {
+	ctx := param.Ctxt
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	run := func(args ...string) (stdout, stderr string, err error) {
+		cmd := exec.CommandContext(ctx, param.AdbPath, param.Args(args...)...)
+		util.ConfigureCommand(cmd)
+		var errors bytes.Buffer
+		cmd.Stderr = &errors
+		out, err := cmd.Output()
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
+		return string(out), errors.String(), err
+	}
+	args := []string{"shell", "pm", "list", "packages", "--user", "0"}
+	stdout, stderr, err := run(args...)
+	if ctx.Err() == nil && (unsupportedPackageListUser.MatchString(stdout) || unsupportedPackageListUser.MatchString(stderr)) {
+		args = args[:4]
+		stdout, stderr, err = run(args...)
+	}
+	command := param.CmdLine(args...)
+	diagnostics := strings.TrimSpace(stdout + "\n" + stderr)
+	if err != nil {
+		if diagnostics != "" {
+			err = fmt.Errorf("%w: %s", err, diagnostics)
+		}
+		return nil, command, err
+	}
+	for _, line := range strings.Split(diagnostics, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "Error:") || strings.HasPrefix(line, "Exception occurred while executing") || unsupportedPackageListUser.MatchString(line) {
+			return nil, command, fmt.Errorf("%s", diagnostics)
+		}
+	}
+	packages := make([]string, 0)
+	seen := make(map[string]bool)
+	for _, line := range strings.Split(stdout, "\n") {
+		packageName, ok := strings.CutPrefix(strings.TrimSpace(line), "package:")
+		if ok && adb.ValidPackageName(packageName) && !seen[packageName] {
+			seen[packageName] = true
+			packages = append(packages, packageName)
+		}
+	}
+	sort.Strings(packages)
+	return packages, command, nil
+}
+
 func UninstallApp(param adb.ExecuteParams) types.ExecResult {
-	cmd := adb.ShellCommand(param.AdbPath, param.DeviceId, fmt.Sprintf("uninstall %s", param.PackageName))
-	return execCmd(cmd)
+	if !adb.ValidPackageName(param.PackageName) {
+		return types.NewExecResultErrorString("uninstall", i18n.T("包名不合法: ")+param.PackageName)
+	}
+	result := runAPKCommand(param, "uninstall", param.PackageName)
+	if result.Error == "" {
+		result.PackageChange = &types.PackageChange{DeviceId: param.DeviceId, PackageName: param.PackageName, Action: "removed"}
+	}
+	return result
 }
 
 func PackagePid(param adb.ExecuteParams) types.ExecResult {

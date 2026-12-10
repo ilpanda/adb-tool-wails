@@ -155,7 +155,6 @@ function RightContainer() {
             // 目标应用：保留当前选择，没有时恢复该设备上次的选择；都没有时留空，由用户选择或使用前台应用
             usePackageListStore.getState().restoreTarget(selectedDevice.id);
             void fetchDeviceInfo();
-            void usePackageListStore.getState().fetchPackages(selectedDevice.id);
         };
         void fetchData();
     }, [selectedDevice]);

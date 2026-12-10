@@ -8,6 +8,7 @@ import FileManager from "./FileManager";
 import ClipboardPanel from "./ClipboardPanel";
 import LogViewer from "./LogViewer";
 import APKInstallConfirm from "./APKInstallConfirm";
+import {usePackageWatch} from "../hooks/usePackageWatch";
 import {useClipboardWatch} from "../hooks/useClipboardWatch";
 import {useAppListPreload} from "../hooks/useAppListPreload";
 import {useNavStore, VIEW} from "../store/navStore";
@@ -18,6 +19,7 @@ function RootContainer() {
     const {view: selectedView, setView: setSelectedView} = useNavStore();
     useAppListPreload();
     useClipboardWatch();
+    usePackageWatch();
     useFileDrop();
     useUpdateCheck();
     const dropHint = useDropHint();

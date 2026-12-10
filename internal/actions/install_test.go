@@ -29,22 +29,26 @@ func TestAPKInstaller(t *testing.T) {
 		wantCalls   int
 		wantPrompts int
 		wantError   string
+		wantChange  string
 	}{
-		{name: "normal install", results: []types.ExecResult{success}, wantCalls: 1},
+		{name: "normal install", results: []types.ExecResult{success}, packageName: "com.example.apk", wantCalls: 1, wantChange: "installed"},
+		{name: "normal install with unreadable APK", results: []types.ExecResult{success}, readErr: fmt.Errorf("bad APK"), wantCalls: 1, wantChange: "reconcile"},
+		{name: "normal install with invalid package", results: []types.ExecResult{success}, packageName: "invalid", wantCalls: 1, wantChange: "reconcile"},
 		{name: "other failure", results: []types.ExecResult{failure}, wantCalls: 1, wantError: "blocked"},
 		{name: "cancel", results: []types.ExecResult{downgrade}, packageName: "com.example.apk", wantCalls: 1, wantPrompts: 1, wantError: "已取消卸载"},
 		{name: "invalid package", results: []types.ExecResult{downgrade}, packageName: "", wantCalls: 1, wantError: "无法读取 APK 包名"},
 		{name: "unreadable APK", results: []types.ExecResult{downgrade}, readErr: fmt.Errorf("bad APK"), wantCalls: 1, wantError: "bad APK"},
 		{name: "dialog failure", results: []types.ExecResult{downgrade}, packageName: "com.example.apk", confirmErr: fmt.Errorf("dialog failed"), wantCalls: 1, wantPrompts: 1, wantError: "未完成卸载确认"},
 		{name: "uninstall failure", results: []types.ExecResult{downgrade, failure}, packageName: "com.example.apk", confirm: true, wantCalls: 2, wantPrompts: 1, wantError: "卸载失败"},
-		{name: "retry failure", results: []types.ExecResult{downgrade, success, failure}, packageName: "com.example.apk", confirm: true, wantCalls: 3, wantPrompts: 1, wantError: "原应用已卸载，但重新安装失败"},
-		{name: "retry success", results: []types.ExecResult{downgrade, success, success}, packageName: "com.example.apk", confirm: true, wantCalls: 3, wantPrompts: 1},
+		{name: "retry failure", results: []types.ExecResult{downgrade, success, failure}, packageName: "com.example.apk", confirm: true, wantCalls: 3, wantPrompts: 1, wantError: "原应用已卸载，但重新安装失败", wantChange: "removed"},
+		{name: "retry success", results: []types.ExecResult{downgrade, success, success}, packageName: "com.example.apk", confirm: true, wantCalls: 3, wantPrompts: 1, wantChange: "installed"},
 		{name: "downgrade only in output", results: []types.ExecResult{types.NewExecResultSuccess("install", downgrade.Res)}, packageName: "com.example.apk", wantCalls: 1, wantPrompts: 1, wantError: versionDowngradeError},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls [][]string
 			prompts := 0
 			installer := apkInstaller{
+				deviceID: "serial-123",
 				run: func(args ...string) types.ExecResult {
 					calls = append(calls, args)
 					if len(calls) > len(tc.results) {
@@ -72,6 +76,16 @@ func TestAPKInstaller(t *testing.T) {
 			}
 			if tc.wantError == "" && result.Error != "" || tc.wantError != "" && !strings.Contains(result.Error, tc.wantError) {
 				t.Fatalf("error=%q; want %q", result.Error, tc.wantError)
+			}
+			var wantChange *types.PackageChange
+			if tc.wantChange != "" {
+				wantChange = &types.PackageChange{DeviceId: "serial-123", Action: tc.wantChange}
+				if tc.wantChange != "reconcile" {
+					wantChange.PackageName = tc.packageName
+				}
+			}
+			if !reflect.DeepEqual(result.PackageChange, wantChange) {
+				t.Fatalf("change=%+v; want %+v", result.PackageChange, wantChange)
 			}
 			if len(calls) > 1 && !reflect.DeepEqual(calls[1], []string{"uninstall", "com.example.apk"}) {
 				t.Fatalf("wrong uninstall command: %v", calls[1])
@@ -174,5 +188,18 @@ func TestReadAPKPackage(t *testing.T) {
 	}
 	if _, err := readAPKPackage(filepath.Join(t.TempDir(), "missing.apk")); err == nil {
 		t.Fatal("missing APK must fail")
+	}
+	if runtime.GOOS == "windows" {
+		return
+	}
+	adbPath := filepath.Join(t.TempDir(), "fake adb")
+	script := "#!/bin/sh\nif [ \"$1\" = get-serialno ]; then\n  echo auto-selected\nelse\n  echo Success\nfi\n"
+	if err := os.WriteFile(adbPath, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	result := InstallApkFile(adb.ExecuteParams{AdbPath: adbPath, PackageName: "com.example.other"}, path)
+	want := &types.PackageChange{DeviceId: "auto-selected", PackageName: pkg, Action: "installed"}
+	if result.Error != "" || !reflect.DeepEqual(result.PackageChange, want) {
+		t.Fatalf("install result=%+v change=%+v; want %+v", result, result.PackageChange, want)
 	}
 }

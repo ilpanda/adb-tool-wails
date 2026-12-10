@@ -43,9 +43,10 @@ const (
 
 // Loader 加载设备上的应用列表。同一时间只进行一次加载：开始新的加载会先取消上一次并等待其结束
 type Loader struct {
-	mu     sync.Mutex
-	cancel context.CancelFunc
-	done   chan struct{}
+	control sync.Mutex
+	mu      sync.Mutex
+	cancel  context.CancelFunc
+	done    chan struct{}
 }
 
 // Load 通过 listPackages 取得包名后，分批从设备端 Aya 服务读取应用信息。
@@ -59,7 +60,8 @@ func (l *Loader) Load(
 	onProgress func(Progress),
 	onBatch func([]PackageInfo),
 ) ([]PackageInfo, error) {
-	l.Cancel()
+	l.control.Lock()
+	l.cancelLoad()
 
 	ctx, cancel := context.WithCancel(parent)
 	done := make(chan struct{})
@@ -67,6 +69,7 @@ func (l *Loader) Load(
 	l.cancel = cancel
 	l.done = done
 	l.mu.Unlock()
+	l.control.Unlock()
 	defer func() {
 		cancel()
 		l.mu.Lock()
@@ -99,6 +102,7 @@ func (l *Loader) Load(
 		return nil, context.Canceled
 	}
 
+	param.DeviceId = client.param.DeviceId
 	packageNames, err := listPackages(param)
 	if err != nil {
 		if cancelled() {
@@ -150,6 +154,12 @@ func (l *Loader) Load(
 
 // Cancel 取消正在进行的加载，最多等待 3 秒让它结束
 func (l *Loader) Cancel() {
+	l.control.Lock()
+	defer l.control.Unlock()
+	l.cancelLoad()
+}
+
+func (l *Loader) cancelLoad() {
 	l.mu.Lock()
 	cancel, done := l.cancel, l.done
 	l.cancel, l.done = nil, nil

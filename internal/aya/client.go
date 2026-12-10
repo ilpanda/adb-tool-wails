@@ -15,8 +15,10 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	pb "adb-tool-wails/internal/aya/proto"
@@ -26,7 +28,7 @@ import (
 )
 
 // AyaDexVersion 当前 aya.dex 的版本号，需要与 server/build.gradle 中的 versionName 保持一致
-const AyaDexVersion = "1.7"
+const AyaDexVersion = "1.8"
 
 type Client struct {
 	param       adb.ExecuteParams
@@ -34,9 +36,11 @@ type Client struct {
 	localPort   string
 	resolves    map[string]chan *pb.Response
 	mu          sync.Mutex
+	lifecycle   sync.Mutex
 	readDone    chan struct{}
 	readStarted bool
 	closed      bool
+	server      *deviceServer
 }
 
 func NewClient(param adb.ExecuteParams) *Client {
@@ -77,49 +81,88 @@ const (
 	requestTimeout = 30 * time.Second
 )
 
-// Connect 连接到 Aya 服务：设备上已有同版本的服务时直接复用，否则重新部署
+// One lock per ADB serial covers version probing, deployment and readiness.
+// An active client keeps a lease until Close so a transient failed probe cannot
+// restart the server underneath an established request.
+type deviceServer struct {
+	connect chan struct{}
+	active  atomic.Int32
+}
+
+var deviceServers sync.Map // map[string]*deviceServer
+
 func (c *Client) Connect(localDexPath string) error {
-	if err := c.checkCancelled(); err != nil {
-		return err
+	c.lifecycle.Lock()
+	defer c.lifecycle.Unlock()
+	if c.server != nil {
+		return fmt.Errorf("Aya client is already connected")
 	}
-
-	// 直接连接并握手，不先用 adb shell 检查服务是否在运行
-	if err := c.connectSocket(); err == nil {
-		c.startReadLoop()
-		remoteVersion, err := c.getRemoteVersion()
-		switch {
-		case err != nil:
-			applog.Infof(applog.CategoryAya, "server_unavailable device=%s err=%q", c.param.DeviceId, err.Error())
-		case remoteVersion == AyaDexVersion:
-			applog.Infof(applog.CategoryAya, "server_reused device=%s version=%s", c.param.DeviceId, remoteVersion)
-			return nil
-		default:
-			applog.Warnf(applog.CategoryAya, "server_version_mismatch device=%s remote=%s local=%s", c.param.DeviceId, remoteVersion, AyaDexVersion)
+	if c.param.DeviceId == "" {
+		serial, err := c.runAdb(5*time.Second, "get-serialno")
+		if err != nil {
+			return fmt.Errorf("resolve Aya device: %w", err)
 		}
-		c.Close()
+		serial = strings.TrimSpace(serial)
+		if serial == "" || serial == "unknown" {
+			return fmt.Errorf("unable to identify Aya device")
+		}
+		c.param.DeviceId = serial
+	}
+	ctx := c.param.Ctxt
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	value, _ := deviceServers.LoadOrStore(c.param.DeviceId, &deviceServer{connect: make(chan struct{}, 1)})
+	server := value.(*deviceServer)
+	select {
+	case server.connect <- struct{}{}:
+		defer func() { <-server.connect }()
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 
-	if err := c.checkCancelled(); err != nil {
-		return err
+	// Probe after acquiring the lock so a concurrent deployment is reused.
+	if err := c.probeServer(); err != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if server.active.Load() > 0 {
+			return fmt.Errorf("Aya unavailable while serving another request: %w", err)
+		}
+		if err := c.deploy(localDexPath); err != nil {
+			return err
+		}
+		if err := c.probeServer(); err != nil {
+			return fmt.Errorf("connect after Aya deployment: %w", err)
+		}
 	}
-	if err := c.deploy(localDexPath); err != nil {
-		return err
-	}
-	if err := c.checkCancelled(); err != nil {
-		return err
-	}
+	server.active.Add(1)
+	c.server = server
+	return nil
+}
+
+func (c *Client) probeServer() error {
 	if err := c.connectSocket(); err != nil {
-		return fmt.Errorf("connect failed: %w", err)
+		return err
 	}
 	c.startReadLoop()
-	return nil
+	version, err := c.getRemoteVersion()
+	if err == nil && version == AyaDexVersion {
+		return nil
+	}
+	_ = c.close()
+	if err != nil {
+		return err
+	}
+	return fmt.Errorf("Aya version mismatch: device %q, expected %q", version, AyaDexVersion)
 }
 
 func (c *Client) startReadLoop() {
 	c.mu.Lock()
 	c.readStarted = true
+	conn, done := c.conn, c.readDone
 	c.mu.Unlock()
-	go c.readLoop()
+	go c.readLoop(conn, done)
 }
 
 // getRemoteVersion 获取远端服务版本号
@@ -230,17 +273,17 @@ func (c *Client) connectSocket() error {
 	applog.Infof(applog.CategoryAya, "socket_connect_started device=%s", c.param.DeviceId)
 
 	// 1. 建立端口转发
-	forwardCmd := adb.Command(c.param.AdbPath, c.param.DeviceId, "forward tcp:0 localabstract:aya")
-	output, err := util.Exec(forwardCmd, true, nil)
+	output, err := c.runAdb(5*time.Second, "forward", "tcp:0", "localabstract:aya")
 	if err != nil {
 		return fmt.Errorf("adb forward failed: %w", err)
 	}
 
 	// 2. 解析端口号
-	c.localPort = strings.TrimSpace(output)
-	if c.localPort == "" {
-		return fmt.Errorf("failed to get forwarded port")
+	port := strings.TrimSpace(output)
+	if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+		return fmt.Errorf("invalid forwarded port: %q", port)
 	}
+	c.localPort = port
 
 	applog.Infof(applog.CategoryAya, "adb_forward_created device=%s local_port=%s", c.param.DeviceId, c.localPort)
 
@@ -266,7 +309,9 @@ func (c *Client) connectSocket() error {
 		return fmt.Errorf("failed to connect to %s: %w", addr, err)
 	}
 
+	c.mu.Lock()
 	c.conn = conn
+	c.mu.Unlock()
 	applog.Infof(applog.CategoryAya, "socket_connected device=%s addr=%s", c.param.DeviceId, addr)
 
 	return nil
@@ -275,24 +320,25 @@ func (c *Client) connectSocket() error {
 // removeForward 移除端口转发
 func (c *Client) removeForward() {
 	if c.localPort != "" {
-		cmd := adb.Command(c.param.AdbPath, c.param.DeviceId, fmt.Sprintf("forward --remove tcp:%s", c.localPort))
-		if _, err := util.Exec(cmd, true, nil); err != nil {
+		param := c.param
+		param.Ctxt = context.Background()
+		if _, err := NewClient(param).runAdb(5*time.Second, "forward", "--remove", "tcp:"+c.localPort); err != nil {
 			applog.Warnf(applog.CategoryAya, "adb_forward_remove_failed device=%s local_port=%s err=%q", c.param.DeviceId, c.localPort, err.Error())
 		}
+		c.localPort = ""
 	}
 }
 
 // readLoop 读取响应的循环
-func (c *Client) readLoop() {
-	defer close(c.readDone)
+func (c *Client) readLoop(conn io.ReadWriteCloser, done chan struct{}) {
+	defer close(done)
 
 	buf := make([]byte, 0)
 	tempBuf := make([]byte, 4096)
 
 	for {
 		c.mu.Lock()
-		conn := c.conn
-		closed := c.closed
+		closed := c.closed || c.readDone != done
 		c.mu.Unlock()
 
 		if conn == nil || closed {
@@ -311,7 +357,7 @@ func (c *Client) readLoop() {
 			}
 			if err != io.EOF {
 				c.mu.Lock()
-				if !c.closed {
+				if !c.closed && c.readDone == done {
 					applog.Warnf(applog.CategoryAya, "socket_read_failed device=%s err=%q", c.param.DeviceId, err.Error())
 				}
 				c.mu.Unlock()
@@ -344,7 +390,7 @@ func (c *Client) readLoop() {
 			}
 
 			c.mu.Lock()
-			if ch, ok := c.resolves[resp.Id]; ok {
+			if ch, ok := c.resolves[resp.Id]; ok && c.readDone == done {
 				ch <- resp
 				delete(c.resolves, resp.Id)
 			}
@@ -381,7 +427,7 @@ func (c *Client) sendMessage(method string, params interface{}, timeout time.Dur
 		Params: string(paramsJSON),
 	}
 
-	if method != "nextClipboardChange" {
+	if method != "nextClipboardChange" && method != "nextPackageChange" {
 		applog.Infof(applog.CategoryAya, "request_sent device=%s method=%s id=%s", c.param.DeviceId, method, id)
 	}
 
@@ -442,7 +488,7 @@ func (c *Client) sendMessage(method string, params interface{}, timeout time.Dur
 		return nil, fmt.Errorf("connection closed")
 	}
 
-	if method != "nextClipboardChange" {
+	if method != "nextClipboardChange" && method != "nextPackageChange" {
 		applog.Infof(applog.CategoryAya, "response_received device=%s id=%s", c.param.DeviceId, resp.Id)
 	}
 
@@ -455,6 +501,12 @@ func (c *Client) sendMessage(method string, params interface{}, timeout time.Dur
 
 // Close 关闭连接
 func (c *Client) Close() error {
+	c.lifecycle.Lock()
+	defer c.lifecycle.Unlock()
+	return c.close()
+}
+
+func (c *Client) close() error {
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -497,9 +549,10 @@ func (c *Client) Close() error {
 	c.readDone = make(chan struct{})
 	c.mu.Unlock()
 
-	if c.localPort != "" {
-		c.removeForward()
-		c.localPort = ""
+	c.removeForward()
+	if c.server != nil {
+		c.server.active.Add(-1)
+		c.server = nil
 	}
 
 	return err

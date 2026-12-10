@@ -30,11 +30,18 @@ type CardAction = 'launch' | 'perf' | 'target' | 'export' | 'uninstall';
 // 首屏数据到达前显示的骨架卡片数；分批加载中，当前页未满时在末尾补的骨架卡片数上限
 const INITIAL_SKELETONS = 8;
 const TRAILING_SKELETONS = 4;
+const EMPTY_APPS: PackageInfo[] = [];
 
 function ApplicationList() {
     const locale = useLocale();
     const {selectedDevice} = useDeviceStore();
-    const {apps, isLoading, partial, progress, load} = useAppListStore();
+    const list = useAppListStore();
+    const {load} = list;
+    const matchesDevice = selectedDevice?.id === list.loadedDeviceId;
+    const apps = matchesDevice ? list.apps : EMPTY_APPS;
+    const isLoading = matchesDevice && list.isLoading;
+    const partial = matchesDevice && list.partial;
+    const progress = matchesDevice ? list.progress : null;
     const targetPackage = usePackageListStore(state =>
         selectedDevice ? state.targetByDevice[selectedDevice.id] ?? '' : '');
 
@@ -62,7 +69,7 @@ function ApplicationList() {
             setCurrentPage(1);
         }
         const result = await load(selectedDevice.id, {force});
-        if (!mountedRef.current) {
+        if (!mountedRef.current || useDeviceStore.getState().selectedDevice?.id !== selectedDevice.id) {
             return;
         }
         if (result.status === 'loaded') {
@@ -89,7 +96,8 @@ function ApplicationList() {
             message.warning(t("请先连接设备"));
             return;
         }
-        loadApps(true);
+        void loadApps(true);
+        void usePackageListStore.getState().fetchPackages(selectedDevice.id);
     };
 
     const handleAction = useCallback(async (action: CardAction, app: PackageInfo) => {
@@ -106,14 +114,9 @@ function ApplicationList() {
             case 'export':
                 await runQuickAction(quickAction('export-app'), ctx);
                 return;
-            case 'uninstall': {
-                const outcome = await runQuickAction(quickAction('uninstall-app'), ctx);
-                if (outcome && outcome.task.status === 'success') {
-                    useAppListStore.getState().removeApp(deviceId, app.packageName);
-                    usePackageListStore.getState().removePackage(deviceId, app.packageName);
-                }
+            case 'uninstall':
+                await runQuickAction(quickAction('uninstall-app'), ctx);
                 return;
-            }
             case 'target':
                 usePackageListStore.getState().setTarget(deviceId, app.packageName);
                 message.success(t("已将 {0} 设为快捷功能的目标应用", [app.label]));
@@ -160,11 +163,17 @@ function ApplicationList() {
         setCurrentPage(1);
     }, [searchText, filterType]);
 
+    const lastPage = Math.max(1, Math.ceil(filteredApps.length / pageSize));
+    const visiblePage = Math.min(currentPage, lastPage);
+    useEffect(() => {
+        if (!partial && currentPage > lastPage) setCurrentPage(lastPage);
+    }, [currentPage, lastPage, partial]);
+
     // 分页
     const paginatedApps = useMemo(() => {
-        const startIndex = (currentPage - 1) * pageSize;
+        const startIndex = (visiblePage - 1) * pageSize;
         return filteredApps.slice(startIndex, startIndex + pageSize);
-    }, [filteredApps, currentPage, pageSize, locale]);
+    }, [filteredApps, visiblePage, pageSize, locale]);
 
     // 统计
     const stats = useMemo(() => ({
@@ -267,7 +276,7 @@ function ApplicationList() {
             {filteredApps.length > 0 && (
                 <div className="flex justify-end">
                     <Pagination
-                        current={currentPage}
+                        current={visiblePage}
                         pageSize={pageSize}
                         total={filteredApps.length}
                         onChange={handlePageChange}

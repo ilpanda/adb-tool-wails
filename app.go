@@ -3,6 +3,7 @@ package main
 import (
 	"adb-tool-wails/internal/adb"
 	"adb-tool-wails/internal/applog"
+	"adb-tool-wails/internal/apps"
 	"adb-tool-wails/internal/aya"
 	"adb-tool-wails/internal/clipboard"
 	"adb-tool-wails/internal/perf"
@@ -39,6 +40,7 @@ type App struct {
 	clipboard         *clipboard.Service
 	perfMonitor       *perf.Monitor
 	appLoader         aya.Loader
+	packageWatcher    *apps.PackageWatcher
 	updater           *update.Updater
 	// adbDownloading 本机没有 adb，正在后台下载内置 adb
 	adbDownloading atomic.Bool
@@ -73,6 +75,12 @@ func (a *App) startup(ctx context.Context) {
 	a.clipboard = clipboard.NewService(ctx, a.store, a.ayaDexPath)
 	a.clipboard.OnWatchChanged = func() { runtime.EventsEmit(ctx, "clipboard-watch-updated") }
 	a.clipboard.OnHistoryChanged = func(serial string) { runtime.EventsEmit(ctx, "clipboard-history-updated", serial) }
+
+	a.packageWatcher = apps.NewPackageWatcher(ctx, a.ayaDexPath, func(event apps.PackageEvent) {
+		runtime.EventsEmit(ctx, "app-package-changed", event)
+	}, func(status apps.WatchStatus) {
+		runtime.EventsEmit(ctx, "app-package-watch-status", status)
+	})
 
 	a.setupEnv()
 	saveAdbPath := ""
@@ -139,6 +147,9 @@ func (a *App) installBuiltinAdb() {
 }
 
 func (a *App) shutdown(ctx context.Context) {
+	if a.packageWatcher != nil {
+		a.packageWatcher.Close()
+	}
 	if a.clipboard != nil {
 		a.clipboard.Close()
 	}

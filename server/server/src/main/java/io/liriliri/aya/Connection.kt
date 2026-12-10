@@ -21,7 +21,7 @@ import java.util.Locale
 class Connection(private val client: LocalSocket) : Thread() {
     private companion object {
         private const val TAG = "Aya.Connection"
-        private var packageCache = JSONObject()
+        private val packageCache = JSONObject()
         private const val ICON_CACHE_DIR = "/data/local/tmp/aya/icons"
         // 前端以 44px 显示图标，96px 足够高分屏使用
         private const val ICON_SIZE = 96
@@ -137,9 +137,11 @@ class Connection(private val client: LocalSocket) : Thread() {
 
         // 应用更新后 lastUpdateTime 会变，用它区分缓存版本；应用名还与系统语言有关
         val cacheKey = "$packageName.${packageInfo.lastUpdateTime}"
-        val cached = getCachedLabelAndIcon(packageName, cacheKey, locale) ?: loadLabelAndIcon(
-            packageName, cacheKey, locale, apkPath, applicationInfo
-        )
+        // Keep a cache miss and the associated disk writes atomic across connections.
+        val cached = synchronized(packageCache) {
+            getCachedLabelAndIcon(packageName, cacheKey, locale)
+                ?: loadLabelAndIcon(packageName, cacheKey, locale, apkPath, applicationInfo)
+        }
         info.put("label", cached.getString("label"))
         info.put("icon", cached.getString("icon"))
 

@@ -28,6 +28,7 @@ export interface ActionTask {
 }
 
 export interface TaskResult {
+    packageChange?: {deviceId: string; packageName?: string; action: string};
     cmd?: string;
     res?: string;
     error?: string;

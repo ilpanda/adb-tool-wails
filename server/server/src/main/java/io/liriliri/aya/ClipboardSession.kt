@@ -1,10 +1,8 @@
 package io.liriliri.aya
 
-import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
-import android.content.Context
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -23,25 +21,6 @@ import kotlin.system.exitProcess
 object ClipboardSession {
     private const val MAX_BYTES = 64 * 1024
     private const val DESKTOP_CLIP = "io.liriliri.aya.desktop_clip"
-    private const val SHELL = "com.android.shell"
-
-    @SuppressLint("PrivateApi")
-    private fun shellContext(): Context {
-        Looper.prepareMainLooper()
-        val type = Class.forName("android.app.ActivityThread")
-        val thread = type.getMethod("systemMain").invoke(null)
-        val system = type.getMethod("getSystemContext").invoke(thread) as Context
-        val shell = system.createPackageContext(SHELL, 0)
-        check(shell.applicationInfo.uid == Process.myUid())
-        if (shell.opPackageName == SHELL) return shell
-
-        // A derived package context can inherit "android" from the system context.
-        // Let Android construct a fresh app context from the shell package's own LoadedApk.
-        val impl = Class.forName("android.app.ContextImpl")
-        val loaded = impl.getDeclaredField("mPackageInfo").apply { isAccessible = true }.get(shell)
-        val create = impl.getDeclaredMethod("createAppContext", type, Class.forName("android.app.LoadedApk"))
-        return create.apply { isAccessible = true }.invoke(null, thread, loaded) as Context
-    }
 
     private fun status(value: String) = JSONObject().put("status", value)
 
@@ -72,7 +51,7 @@ object ClipboardSession {
                 return
             }
             info.put("package", context.packageName).put("opPackage", context.opPackageName)
-            if (context.opPackageName != SHELL || context.applicationInfo.uid != Process.myUid()) {
+            if (context.opPackageName != SHELL_PACKAGE || context.applicationInfo.uid != Process.myUid()) {
                 reply(hello, info)
                 return
             }

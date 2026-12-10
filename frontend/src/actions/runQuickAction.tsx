@@ -4,6 +4,9 @@ import {ExecuteAction, GetTerminalOpenMode, RevealPath} from '../../wailsjs/go/m
 import {ACTION_META, QuickAction, actionLabel} from '../data/quickActions';
 import {ActionTask, TaskResult, useActionTaskStore} from '../store/actionTaskStore';
 import {getActionErrorGuidance} from './actionErrors';
+import {useAppListStore} from '../store/appListStore';
+import {usePackageListStore} from '../store/packageListStore';
+import {useDeviceStore} from '../store/deviceStore';
 import {ActionErrorHelp} from '../component/ActionErrorHelp';
 
 interface RunContext {
@@ -103,6 +106,28 @@ function presentResult(task: ActionTask) {
     }
 }
 
+function syncPackageChange(change: NonNullable<TaskResult['packageChange']>, deviceId: string) {
+    const apps = useAppListStore.getState();
+    const packages = usePackageListStore.getState();
+    const name = change.packageName;
+    if (change.action === 'installed' && name) {
+        packages.addPackage(deviceId, name);
+        void apps.refreshPackage(deviceId, name);
+    } else if (change.action === 'removed' && name) {
+        const state = apps.appListCache.get(deviceId);
+        const cached = state?.find(app => app.packageName === name)
+            ?? (apps.loadedDeviceId === deviceId ? apps.apps.find(app => app.packageName === name) : undefined);
+        if (cached && !cached.system) {
+            apps.removeApp(deviceId, name);
+            packages.removePackage(deviceId, name);
+        }
+        // A successful uninstall can expose the factory version of a system app.
+        void apps.refreshPackage(deviceId, name);
+    } else if (change.action === 'reconcile') {
+        void apps.reconcile(deviceId);
+    }
+}
+
 /**
  * 执行一个快捷功能：危险操作先确认，创建任务记录，执行完成后按类型展示结果。
  * 返回 null 表示用户在确认框中取消。
@@ -124,6 +149,7 @@ export async function runQuickAction(item: QuickAction, ctx: RunContext): Promis
         deviceName: ctx.deviceName,
     });
 
+    const deviceRevision = useAppListStore.getState().deviceRevision(ctx.deviceId);
     let result: TaskResult;
     try {
         result = await ExecuteAction({
@@ -138,6 +164,13 @@ export async function runQuickAction(item: QuickAction, ctx: RunContext): Promis
     }
 
     useActionTaskStore.getState().finishTask(id, result);
+    if (result.packageChange) {
+        const deviceId = result.packageChange.deviceId || ctx.deviceId;
+        if (useDeviceStore.getState().devices.some(device => device.id === deviceId) &&
+            (deviceId !== ctx.deviceId || useAppListStore.getState().deviceRevision(deviceId) === deviceRevision)) {
+            syncPackageChange(result.packageChange, deviceId);
+        }
+    }
     const task = useActionTaskStore.getState().tasks.find(t => t.id === id)!;
 
     // 每次只用一种方式反馈结果：展开了执行记录就不再弹通知或结果面板，避免同时弹出
