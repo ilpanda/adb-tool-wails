@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"os/exec"
 	"regexp"
+	"slices"
+	"sort"
 	"strings"
 )
 
@@ -22,18 +24,42 @@ func GetAllActivity(param adb.ExecuteParams) types.ExecResult {
 }
 
 func GetCurrentFragments(param adb.ExecuteParams) types.ExecResult {
-	result := dumpActivity(param, "top")
-	if result.Error != "" {
-		return result
+	stack := dumpActivity(param, "activities")
+	if stack.Error != "" {
+		return stack
 	}
-	result.Res = formatTopFragments(result.Res, func() string {
-		stack := dumpActivity(param, "activities")
-		return stack.Res
-	})
-	if result.Res == "" {
-		result.Error = i18n.T("未检测到前台 Activity。")
+	pkg := foregroundPackage(stack.Res)
+	if !adb.ValidPackageName(pkg) {
+		return types.NewExecResultErrorString(stack.Cmd, i18n.T("未检测到前台应用。"))
+	}
+	result := dumpActivity(param, pkg)
+	if result.Error == "Bad activity command, or no activities match: "+pkg {
+		// A task can disappear between the stack and package dumps.
+		result.Error = ""
+	}
+	if result.Error == "" {
+		result.Res = formatPackageFragments(result.Res, pkg)
 	}
 	return result
+}
+
+func foregroundPackage(raw string) string {
+	displays, resumed := parseActivityStack(raw)
+	var first string
+	for _, display := range displays {
+		for _, task := range display.tasks {
+			for _, item := range task.history {
+				pkg, _, _ := strings.Cut(item.component, "/")
+				if resumed[item.activityRecord] {
+					return pkg
+				}
+				if first == "" {
+					first = pkg
+				}
+			}
+		}
+	}
+	return first
 }
 
 func dumpActivity(param adb.ExecuteParams, kind string) types.ExecResult {
@@ -284,6 +310,7 @@ type topActivity struct {
 	component, pid, taskID string
 	resumed                bool
 	stopped                bool
+	timedOut               bool
 	body                   []string
 }
 
@@ -294,7 +321,7 @@ type dumpFragment struct {
 	children                   []dumpFragment
 }
 
-func formatTopFragments(raw string, fallbackStack func() string) string {
+func parseTopActivities(raw string) []topActivity {
 	lines := strings.Split(raw, "\n")
 	var blocks []topActivity
 	start := 0
@@ -322,71 +349,105 @@ func formatTopFragments(raw string, fallbackStack func() string) string {
 	if start > 0 {
 		blocks[len(blocks)-1].body = lines[start:]
 	}
-	if len(blocks) == 0 {
-		return ""
+	return blocks
+}
+
+type fragmentTask struct {
+	id         string
+	resumed    bool
+	activities []topActivity
+}
+
+func formatPackageFragments(raw, pkg string) string {
+	var tasks []*fragmentTask
+	byID := make(map[string]*fragmentTask)
+	count := 0
+	for _, block := range parseTopActivities(raw) {
+		name, _, _ := strings.Cut(block.component, "/")
+		if name != pkg || block.pid == "(not running)" {
+			continue
+		}
+		block.readState()
+		task := byID[block.taskID]
+		if task == nil {
+			task = &fragmentTask{id: block.taskID}
+			byID[block.taskID] = task
+			tasks = append(tasks, task)
+		}
+		task.activities = append(task.activities, block)
+		task.resumed = task.resumed || block.resumed
+		count++
+	}
+	if count == 0 {
+		return "Package: " + pkg + "\n" + i18n.T("当前应用未检测到存活的 Activity。")
 	}
 
-	var selected []topActivity
-	for i := range blocks {
-		blocks[i].readState()
-		if blocks[i].resumed {
-			selected = append(selected, blocks[i])
-		}
-	}
-	if len(selected) == 0 {
-		selected = blocks[:1]
-		// Some builds dump background tasks first in `activity top`. With no
-		// resumed block, use the order from `activities` when it is available.
-		if len(blocks) > 1 && fallbackStack != nil {
-			if top := topActivityFromStack(fallbackStack(), blocks); top != nil {
-				selected = []topActivity{*top}
-			}
-		}
-	}
+	// Keep the dump's task order within the resumed and background groups.
+	sort.SliceStable(tasks, func(i, j int) bool { return tasks[i].resumed && !tasks[j].resumed })
 	var output strings.Builder
-	for _, block := range selected {
-		if output.Len() > 0 {
-			output.WriteByte('\n')
+	if len(tasks) == 1 {
+		fmt.Fprintf(&output, "Package: %s (%s, %s)\n", pkg, fragmentTaskLabel(tasks[0].id), aliveActivityCount(count))
+		writeActivityFragments(&output, tasks[0].activities, "")
+	} else {
+		fmt.Fprintf(&output, "Package: %s (%s)\n", pkg, aliveActivityCount(count))
+		for i, task := range tasks {
+			branch, childPrefix := treeBranch(i == len(tasks)-1)
+			fmt.Fprintf(&output, "%s%s (%s)\n", branch, fragmentTaskLabel(task.id), aliveActivityCount(len(task.activities)))
+			writeActivityFragments(&output, task.activities, childPrefix)
 		}
-		fmt.Fprintf(&output, "Activity: %s (pid=%s", block.component, block.pid)
-		if block.resumed {
-			output.WriteString(", resumed")
-		} else if block.stopped {
-			output.WriteString(", stopped")
-		}
-		output.WriteString(")\n")
-		fragments := block.fragments()
-		if len(fragments) == 0 {
-			fmt.Fprintln(&output, i18n.T("当前页面未检测到 Fragment。"))
-		}
-		writeFragmentTree(&output, fragments, "")
 	}
 	return strings.TrimRight(output.String(), "\n")
 }
 
-func topActivityFromStack(raw string, blocks []topActivity) *topActivity {
-	displays, _ := parseActivityStack(raw)
-	for _, display := range displays {
-		for _, task := range display.tasks {
-			for _, item := range task.history {
-				for i := range blocks {
-					block := &blocks[i]
-					if block.component == item.component && (block.taskID == "" || task.id == "" || block.taskID == task.id) {
-						return block
-					}
-				}
-			}
-		}
+func fragmentTaskLabel(id string) string {
+	if id == "" {
+		return "Task"
 	}
-	return nil
+	return "Task #" + id
+}
+
+func aliveActivityCount(count int) string {
+	if count == 1 {
+		return "1 activity"
+	}
+	return fmt.Sprintf("%d activities", count)
+}
+
+func writeActivityFragments(out *strings.Builder, activities []topActivity, prefix string) {
+	// Android prints the task root first. Show the topmost activity first.
+	slices.Reverse(activities)
+	for i, block := range activities {
+		branch, childPrefix := treeBranch(i == len(activities)-1)
+		fmt.Fprintf(out, "%s%sActivity: %s (pid=%s", prefix, branch, block.component, block.pid)
+		if block.resumed {
+			out.WriteString(", resumed")
+		} else if block.stopped {
+			out.WriteString(", stopped")
+		}
+		if block.timedOut {
+			out.WriteString(", dump-timeout)\n")
+			continue
+		}
+		out.WriteString(")\n")
+		writeFragmentTree(out, block.fragments(), prefix+childPrefix)
+	}
 }
 
 func (block *topActivity) readState() {
 	// The framework section is authoritative. Some ROMs only print AndroidX state.
-	var frameworkState bool
+	var frameworkState, hasLocalState, dumpFailed bool
 	for i, line := range block.body {
-		match := localActivityState.FindStringSubmatch(strings.TrimSpace(line))
-		if match == nil || (match[1] == "FragmentActivity" && frameworkState) {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "Failure while dumping the activity:") ||
+			(strings.HasPrefix(line, "*** SERVICE 'activity' ") && strings.Contains(line, "DUMP TIMEOUT")) {
+			dumpFailed = true
+		}
+		match := localActivityState.FindStringSubmatch(line)
+		if match == nil {
+			continue
+		}
+		hasLocalState = true
+		if match[1] == "FragmentActivity" && frameworkState {
 			continue
 		}
 		for _, state := range block.body[i+1:] {
@@ -405,6 +466,7 @@ func (block *topActivity) readState() {
 			}
 		}
 	}
+	block.timedOut = dumpFailed && !hasLocalState
 }
 
 func (block topActivity) fragments() []dumpFragment {
@@ -589,7 +651,7 @@ func visibleFragments(fragments []dumpFragment) []dumpFragment {
 	for _, fragment := range fragments {
 		fragment.children = visibleFragments(fragment.children)
 		name := fragment.name[strings.LastIndex(fragment.name, ".")+1:]
-		if name == "ReportFragment" {
+		if name == "ReportFragment" || fragment.tag == "androidx.lifecycle.LifecycleDispatcher.report_fragment_tag" {
 			result = append(result, fragment.children...)
 			continue
 		}
@@ -600,10 +662,7 @@ func visibleFragments(fragments []dumpFragment) []dumpFragment {
 
 func writeFragmentTree(out *strings.Builder, fragments []dumpFragment, prefix string) {
 	for i, fragment := range fragments {
-		branch, childPrefix := "├─ ", "│  "
-		if i == len(fragments)-1 {
-			branch, childPrefix = "└─ ", "   "
-		}
+		branch, childPrefix := treeBranch(i == len(fragments)-1)
 		fmt.Fprintf(out, "%s%s%s{%s}", prefix, branch, fragment.name, fragment.hash)
 		if fragment.id != "" {
 			fmt.Fprintf(out, "  id=%s", fragment.id)
@@ -622,4 +681,11 @@ func writeFragmentTree(out *strings.Builder, fragments []dumpFragment, prefix st
 		out.WriteByte('\n')
 		writeFragmentTree(out, fragment.children, prefix+childPrefix)
 	}
+}
+
+func treeBranch(last bool) (branch, childPrefix string) {
+	if last {
+		return "└─ ", "   "
+	}
+	return "├─ ", "│  "
 }

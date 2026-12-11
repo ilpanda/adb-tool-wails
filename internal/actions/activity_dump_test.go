@@ -61,7 +61,7 @@ Display #2
 	}
 }
 
-func TestFormatTopFragmentsAndroid16(t *testing.T) {
+func TestFormatPackageFragmentsAndroid16(t *testing.T) {
 	const raw = `TASK example id=4
   ACTIVITY com.example/.Details bbbb pid=9711
     Local Activity 123 State:
@@ -105,47 +105,92 @@ TASK second id=5
     Local Activity 012 State:
       mResumed=false mStopped=true
 `
-	const want = `Activity: com.example/.Details (pid=9711, stopped)
-├─ ExplanationFragment{b2d083a}  id=0x7f000021  tag=framework  [removing]
-└─ AppInfoDashboardFragment{7da7609}  id=0x7f0a086a
-   └─ PlanFragment{1234abc}  tag=tab1  [hidden]  [detached]  [not-added]
-      └─ Grandchild{456cde}`
-	if got := formatTopFragments(raw, nil); got != want {
+	const want = `Package: com.example (Task #4, 1 activity)
+└─ Activity: com.example/.Details (pid=9711, stopped)
+   ├─ ExplanationFragment{b2d083a}  id=0x7f000021  tag=framework  [removing]
+   └─ AppInfoDashboardFragment{7da7609}  id=0x7f0a086a
+      └─ PlanFragment{1234abc}  tag=tab1  [hidden]  [detached]  [not-added]
+         └─ Grandchild{456cde}`
+	if got := formatPackageFragments(raw, "com.example"); got != want {
 		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
 	}
 }
 
-func TestFormatTopFragmentsSplitScreen(t *testing.T) {
+func TestFormatPackageFragmentsSingleTask(t *testing.T) {
 	i18n.SetLanguage("en")
 	t.Cleanup(func() { i18n.SetLanguage("zh-CN") })
-	const raw = `TASK background id=4
-  ACTIVITY com.example/.Background abcd pid=1
+	const raw = `TASK example id=5
+  ACTIVITY com.example/.Root abcd pid=1
     Local Activity abcd State:
       mResumed=false mStopped=true
-    ViewRoot:
-      mResumed=true
-TASK left id=5
-  ACTIVITY com.example/.Left bcde pid=2
+      Active Fragments in 86d0eca:
+        #0: RootFragment{abcd}
+  ACTIVITY com.example/.Dead abce pid=(not running)
+  ACTIVITY com.example/.Top bcde pid=2
     Local Activity bcde State:
       mResumed=true mStopped=false
-      Active Fragments in 86d0eca:
-        #0: ReportFragment{b2d083b}
-      FragmentManager misc state:
+    Local FragmentActivity bcde State:
+      mCreated=true mResumed=true mStopped=false    Active Fragments:
+    ParentFragment{face} (uuid id=0x12)
+        Child FragmentManager{123abc in ParentFragment{face}}}:
+          Added Fragments:
+            #0: ChildFragment{babe} (uuid tag=child)
+`
+	const want = `Package: com.example (Task #5, 2 activities)
+├─ Activity: com.example/.Top (pid=2, resumed)
+│  └─ ParentFragment{face}  id=0x12
+│     └─ ChildFragment{babe}  tag=child
+└─ Activity: com.example/.Root (pid=1, stopped)
+   └─ RootFragment{abcd}`
+	if got := formatPackageFragments(raw, "com.example"); got != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestFormatPackageFragmentsMultiTask(t *testing.T) {
+	i18n.SetLanguage("en")
+	t.Cleanup(func() { i18n.SetLanguage("zh-CN") })
+	const raw = `TASK 1000:com.android.settings.root id=8768 userId=0
+  ACTIVITY com.android.settings/.Settings abcd pid=9711
+    Local Activity abcd State:
+      mResumed=false mStopped=true
     Loader:
       #0: AutofillManager{1880}
-TASK right id=6
-  ACTIVITY com.example/.Right cdef pid=3
+  ACTIVITY com.android.settings/.SubSettings bcde pid=9711
+    Failure while dumping the activity: java.io.IOException: Timeout
+  ACTIVITY com.android.settings.intelligence/.Other cdef pid=71
+TASK 1000:.applications.InstalledAppDetailsTop id=8796 userId=0
+  ACTIVITY com.android.settings/.Apps bcdf pid=9700
+    *** SERVICE 'activity' DUMP TIMEOUT (10000ms) ***
+  ACTIVITY com.android.settings/.Details cdef pid=9711
+    Local Activity cdef State:
+      mResumed=true mStopped=false
     Local FragmentActivity cdef State:
       mCreated=true mResumed=true mStopped=false
     Added Fragments:
-      #0: CustomReportFragment{abcd} (uuid tag=real)
+      #0: DetailsFragment{abcd} (uuid tag=real)
+    *** SERVICE 'activity' DUMP TIMEOUT (10000ms) ***
 `
-	const want = `Activity: com.example/.Left (pid=2, resumed)
-No Fragments found on the current screen.
+	const want = `Package: com.android.settings (4 activities)
+├─ Task #8796 (2 activities)
+│  ├─ Activity: com.android.settings/.Details (pid=9711, resumed)
+│  │  └─ DetailsFragment{abcd}  tag=real
+│  └─ Activity: com.android.settings/.Apps (pid=9700, dump-timeout)
+└─ Task #8768 (2 activities)
+   ├─ Activity: com.android.settings/.SubSettings (pid=9711, dump-timeout)
+   └─ Activity: com.android.settings/.Settings (pid=9711, stopped)`
+	if got := formatPackageFragments(raw, "com.android.settings"); got != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+	}
+}
 
-Activity: com.example/.Right (pid=3, resumed)
-└─ CustomReportFragment{abcd}  tag=real`
-	if got := formatTopFragments(raw, nil); got != want {
+func TestFormatPackageFragmentsNoAliveActivities(t *testing.T) {
+	const raw = `TASK 1000:com.android.settings.root id=22836 userId=0
+  ACTIVITY com.android.settings/.Settings eeb5016 pid=(not running)
+  ACTIVITY com.android.settings/.SubSettings 175c5b0 pid=(not running)
+  ACTIVITY com.android.settings.intelligence/.Search dead pid=3033`
+	const want = "Package: com.android.settings\n当前应用未检测到存活的 Activity。"
+	if got := formatPackageFragments(raw, "com.android.settings"); got != want {
 		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
 	}
 }
@@ -161,7 +206,7 @@ func TestActivityDumpActions(t *testing.T) {
 		run                           func(adb.ExecuteParams) types.ExecResult
 	}{
 		{"activities", "No running Activity stacks found.", "", GetAllActivity},
-		{"top", "", "No foreground Activity found.", GetCurrentFragments},
+		{"activities", "", "No foreground app found.", GetCurrentFragments},
 	} {
 		for _, tc := range []struct{ name, body, output, errorText string }{
 			{"empty dump", "echo 'No activities'", action.emptyOutput, action.emptyError},
@@ -196,24 +241,7 @@ func TestActivityDumpCancellation(t *testing.T) {
 	}
 }
 
-func TestFormatTopFragmentsColorOS13Asleep(t *testing.T) {
-	const raw = `TASK 10325:com.tencent.mobileqq id=22851 userId=0
-  ACTIVITY com.tencent.mobileqq/.activity.LoginActivity b5c8c0c pid=(not running)
-
-TASK 1000:com.android.settings.root id=22836 userId=0
-  ACTIVITY com.android.settings/.SubSettings 175c5b0 pid=(not running)
-
-TASK null id=2 userId=0
-  ACTIVITY com.android.launcher/.Launcher 21d21b2 pid=3981
-    Local Activity cecab15 State:
-      mResumed=false mStopped=true mFinished=false
-      Active Fragments in c7ae380:
-        #0: ReportFragment{6a40db9 #0 androidx.lifecycle.LifecycleDispatcher.report_fragment_tag}
-      Added Fragments:
-        #0: ReportFragment{6a40db9 #0 androidx.lifecycle.LifecycleDispatcher.report_fragment_tag}
-    ViewRoot:
-      #0: AutofillManager{1234}
-`
+func TestForegroundPackage(t *testing.T) {
 	const stack = `Display #0 (activities from top to bottom):
   * Task{e734009 #1 type=home U=0 visible=true mode=fullscreen}
     * Task{47b46c5 #2 type=home U=0 visible=true mode=fullscreen}
@@ -223,8 +251,64 @@ TASK null id=2 userId=0
   * Task{827fc5b #22851 type=standard U=0 visible=false mode=fullscreen}
     * Hist  #0: ActivityRecord{b5c8c0c u0 com.tencent.mobileqq/.activity.LoginActivity} t22851}
 `
-	const want = "Activity: com.android.launcher/.Launcher (pid=3981, stopped)\n当前页面未检测到 Fragment。"
-	if got := formatTopFragments(raw, func() string { return stack }); got != want {
+	if got := foregroundPackage(stack); got != "com.android.launcher" {
+		t.Fatalf("screen-off package = %q", got)
+	}
+	resumed := stack + "\nResumedActivity: ActivityRecord{175c5b0 u0 com.android.settings/.SubSettings} t22836}"
+	if got := foregroundPackage(resumed); got != "com.android.settings" {
+		t.Fatalf("resumed package = %q", got)
+	}
+}
+
+func TestGetCurrentFragmentsPackageDump(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake ADB uses a POSIX script")
+	}
+	const foregroundDump = `if [ "$6" = activities ]; then
+  echo 'Display #0'
+  echo '  * Task{abc #2}'
+  echo '    * Hist #0: ActivityRecord{abc u0 com.example/.Main t2}'
+  exit 0
+fi
+`
+	for _, tc := range []struct{ name, body, wantOutput, wantError string }{
+		{"package query", `echo 'TASK example id=2'; echo '  ACTIVITY com.example/.Main abc pid=123'`,
+			"Package: com.example (Task #2, 1 activity)\n└─ Activity: com.example/.Main (pid=123)", ""},
+		{"no matches", `echo 'Bad activity command, or no activities match: com.example'; exit 1`,
+			"Package: com.example\n当前应用未检测到存活的 Activity。", ""},
+		{"offline", `echo 'adb: device offline' >&2; exit 1`, "", "adb: device offline"},
+		{"permission", `echo 'Permission Denial: cannot dump ActivityManager'`, "", "Permission Denial: cannot dump ActivityManager"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			adbPath, callsPath := packageTestADB(t, foregroundDump+tc.body)
+			param := adb.ExecuteParams{AdbPath: adbPath, DeviceId: "serial-123", PackageName: "com.other"}
+			got := GetCurrentFragments(param)
+			if got.Cmd != param.CmdLine("shell", "dumpsys", "activity", "com.example") || got.Res != tc.wantOutput || got.Error != tc.wantError {
+				t.Fatalf("result = %+v", got)
+			}
+			calls, err := os.ReadFile(callsPath)
+			const wantCalls = "-s serial-123 shell dumpsys activity activities\n-s serial-123 shell dumpsys activity com.example\n"
+			if err != nil || string(calls) != wantCalls {
+				t.Fatalf("calls=%q err=%v", calls, err)
+			}
+		})
+	}
+}
+
+func TestFormatPackageFragmentsTechnicalTreeInChineseLocale(t *testing.T) {
+	i18n.SetLanguage("zh-CN")
+	const raw = `ACTIVITY com.example/.Root abcd pid=1
+  Local Activity abcd State:
+    mResumed=false mStopped=true
+    Active Fragments in 123:
+      #0: t0{489e49c #0 androidx.lifecycle.LifecycleDispatcher.report_fragment_tag}
+        mFragmentId=#0 mTag=androidx.lifecycle.LifecycleDispatcher.report_fragment_tag
+ACTIVITY com.example/.Top abce pid=2
+  Failure while dumping the activity: java.io.IOException: Timeout`
+	const want = `Package: com.example (Task, 2 activities)
+├─ Activity: com.example/.Top (pid=2, dump-timeout)
+└─ Activity: com.example/.Root (pid=1, stopped)`
+	if got := formatPackageFragments(raw, "com.example"); got != want {
 		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
 	}
 }
