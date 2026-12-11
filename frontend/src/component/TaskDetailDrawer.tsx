@@ -118,9 +118,7 @@ function TaskDetailDrawer() {
                                     title="Result"
                                     action={<Button type="text" size="small" icon={<CopyOutlined/>} onClick={() => copy(task.output, t("已复制结果"))}/>}
                                 >
-                                    <pre className={`m-0 max-h-[50vh] overflow-auto whitespace-pre-wrap break-all rounded-lg border border-hairline bg-canvas px-4 py-3 font-mono leading-6 text-ink ${
-                                        task.output.trim().split('\n').length <= 2 && task.output.length < 120 ? 'text-[15px] font-medium' : 'text-[12px] leading-5'
-                                    }`}>
+                                    <pre className="m-0 max-h-[50vh] overflow-auto whitespace-pre-wrap break-all rounded-lg border border-hairline bg-canvas px-4 py-3 font-mono text-[12px] leading-5 text-ink">
                                         {task.output.trim()}
                                     </pre>
                                 </Block>
