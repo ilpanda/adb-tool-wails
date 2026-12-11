@@ -8,6 +8,7 @@ import (
 	"adb-tool-wails/internal/util"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os/exec"
 	"path/filepath"
@@ -19,8 +20,6 @@ import (
 )
 
 // 应用相关操作：当前页面、启动 / 结束 / 清除数据、权限、包信息、导出与卸载
-
-var reFragmentRow = regexp.MustCompile(`^\s*#\d+`)
 
 func GetCurrentPackageAndActivityName(param adb.ExecuteParams) types.ExecResult {
 	cmd := adb.ShellCommand(param.AdbPath, param.DeviceId, "dumpsys activity activities")
@@ -54,28 +53,6 @@ func GetCurrentPackageName(param adb.ExecuteParams) types.ExecResult {
 	return types.NewExecResultSuccess(res.Cmd, packageName)
 }
 
-func GetAllActivity(param adb.ExecuteParams) types.ExecResult {
-	cmd := adb.ShellCommand(param.AdbPath, param.DeviceId, "dumpsys activity activities")
-	result, err := util.Exec(cmd, true, nil)
-	if err != nil {
-		return types.NewExecResultFromError(cmd, "", err)
-	}
-
-	lines := filterActivityHistoryLines(result)
-	return types.NewExecResultSuccess(cmd, strings.Join(lines, "\n"))
-}
-
-func GetAllFragment(param adb.ExecuteParams) types.ExecResult {
-	cmd := adb.ShellCommand(param.AdbPath, param.DeviceId, fmt.Sprintf("dumpsys activity %s", param.PackageName))
-	result, err := util.Exec(cmd, true, nil)
-	if err != nil {
-		return types.NewExecResultFromError(cmd, "", err)
-	}
-
-	lines := filterFragmentLines(result)
-	return types.NewExecResultSuccess(cmd, strings.Join(lines, "\n"))
-}
-
 func extractActivityComponent(line string) string {
 	for _, field := range strings.Fields(line) {
 		if !strings.Contains(field, "/") {
@@ -84,32 +61,6 @@ func extractActivityComponent(line string) string {
 		return strings.Trim(field, "{}")
 	}
 	return ""
-}
-
-func filterActivityHistoryLines(content string) []string {
-	lines := util.MultiLine(content)
-	result := make([]string, 0, len(lines))
-	for _, line := range lines {
-		if strings.Contains(line, "Hist #") || strings.Contains(line, "* Hist") {
-			result = append(result, line)
-		}
-	}
-	return result
-}
-
-func filterFragmentLines(content string) []string {
-	lines := util.MultiLine(content)
-	result := make([]string, 0, len(lines))
-	for _, line := range lines {
-		if !reFragmentRow.MatchString(line) {
-			continue
-		}
-		if strings.Contains(line, "ReportFragment") || strings.Contains(line, "plan") {
-			continue
-		}
-		result = append(result, line)
-	}
-	return result
 }
 
 func KillApp(param adb.ExecuteParams) types.ExecResult {
@@ -466,13 +417,41 @@ func UninstallApp(param adb.ExecuteParams) types.ExecResult {
 }
 
 func PackagePid(param adb.ExecuteParams) types.ExecResult {
-	cmd := adb.ShellCommand(param.AdbPath, param.DeviceId, fmt.Sprintf("pidof %s", param.PackageName))
-	result := execCmd(cmd)
-	if result.Error == "" && result.Res == "" {
-		result.Error = i18n.T("pid is null，请检测应用是否运行。")
+	if !adb.ValidPackageName(param.PackageName) {
+		return types.NewExecResultErrorString("pidof", fmt.Sprintf(i18n.T("包名不合法: %s"), param.PackageName))
 	}
-	result.Res = strings.TrimSpace(result.Res)
-	return result
+
+	args := []string{"shell", "pidof", param.PackageName}
+	command := param.CmdLine(args...)
+	ctx := param.Ctxt
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cmd := exec.CommandContext(ctx, param.AdbPath, param.Args(args...)...)
+	util.ConfigureCommand(cmd)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	output, diagnostic := strings.TrimSpace(stdout.String()), strings.TrimSpace(stderr.String())
+	if err == nil && output != "" {
+		return types.NewExecResultSuccess(command, output)
+	}
+
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		err = ctxErr
+	} else if output == "" && diagnostic == "" {
+		var exitErr *exec.ExitError
+		if err == nil || (errors.As(err, &exitErr) && exitErr.ExitCode() == 1) {
+			return types.NewExecResultErrorString(command, fmt.Sprintf(i18n.T("应用未运行（未找到 %s 的进程），请先启动应用。"), param.PackageName))
+		}
+	}
+	if diagnostic == "" {
+		diagnostic = output
+		if diagnostic == "" {
+			diagnostic = err.Error()
+		}
+	}
+	return types.NewExecResultFromString(command, output, diagnostic)
 }
 
 // 跳转到 App 详情页

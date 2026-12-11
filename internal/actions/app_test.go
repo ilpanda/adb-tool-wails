@@ -2,6 +2,7 @@ package actions
 
 import (
 	"adb-tool-wails/internal/adb"
+	"adb-tool-wails/internal/i18n"
 	"adb-tool-wails/internal/types"
 	"context"
 	"errors"
@@ -103,6 +104,78 @@ func TestListInstalledPackagesCanceled(t *testing.T) {
 	packages, err := ListInstalledPackages(adb.ExecuteParams{Ctxt: ctx, AdbPath: "unused-adb"})
 	if packages != nil || !errors.Is(err, context.Canceled) {
 		t.Fatalf("packages=%v err=%v; want cancellation", packages, err)
+	}
+}
+
+func TestPackagePid(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake ADB uses a POSIX script")
+	}
+	t.Cleanup(func() { i18n.SetLanguage("zh-CN") })
+	const pkg = "com.example.app"
+	const notRunning = "应用未运行（未找到 com.example.app 的进程），请先启动应用。"
+	for _, tc := range []struct {
+		name, locale, body, wantOutput, wantError string
+	}{
+		{"running", "zh-CN", `printf ' 1234\r\n'`, "1234", ""},
+		{"modern adb", "zh-CN", "exit 1", "", notRunning},
+		{"modern adb English", "en", "exit 1", "", "App is not running (no process found for com.example.app). Launch the app first."},
+		{"legacy adb", "zh-CN", "exit 0", "", notRunning},
+		{"device error", "zh-CN", `echo "adb: device 'xxx' not found" >&2; exit 1`, "", "adb: device 'xxx' not found"},
+		{"warning without PID", "zh-CN", "echo 'device offline' >&2", "", "device offline"},
+		{"stdout diagnostic", "zh-CN", "echo 'device offline'; exit 1", "device offline", "device offline"},
+		{"other exit status", "zh-CN", "exit 2", "", "exit status 2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			i18n.SetLanguage(tc.locale)
+			adbPath, callsPath := packageTestADB(t, tc.body)
+			param := adb.ExecuteParams{AdbPath: adbPath, DeviceId: "serial-123", PackageName: pkg}
+			result := PackagePid(param)
+			wantCmd := param.CmdLine("shell", "pidof", pkg)
+			if result.Cmd != wantCmd || result.Res != tc.wantOutput || result.Error != tc.wantError {
+				t.Fatalf("result=%+v; want cmd=%q output=%q error=%q", result, wantCmd, tc.wantOutput, tc.wantError)
+			}
+			calls, err := os.ReadFile(callsPath)
+			if err != nil || string(calls) != "-s serial-123 shell pidof "+pkg+"\n" {
+				t.Fatalf("calls=%q err=%v", calls, err)
+			}
+		})
+	}
+}
+
+func TestPackagePidRejectsInvalidPackage(t *testing.T) {
+	result := PackagePid(adb.ExecuteParams{AdbPath: "unused-adb", PackageName: "com.example.app;echo bad"})
+	if want := "包名不合法: com.example.app;echo bad"; result.Error != want {
+		t.Fatalf("result=%+v; want error %q", result, want)
+	}
+}
+
+func TestPackagePidPreservesExecutionErrors(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "missing-adb")
+	param := adb.ExecuteParams{AdbPath: path, PackageName: "com.example.app"}
+	if result := PackagePid(param); !strings.Contains(result.Error, path) {
+		t.Fatalf("result=%+v; want executable error for %q", result, path)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	param.Ctxt = ctx
+	if result := PackagePid(param); result.Error != context.Canceled.Error() {
+		t.Fatalf("result=%+v; want cancellation", result)
+	}
+}
+
+func TestDumpSysMemInfoAppNotRunning(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake ADB uses a POSIX script")
+	}
+	adbPath, callsPath := packageTestADB(t, "exit 1")
+	result := DumpSysMemInfo(adb.ExecuteParams{AdbPath: adbPath, DeviceId: "serial-123", PackageName: "com.example.app"})
+	if want := "应用未运行（未找到 com.example.app 的进程），请先启动应用。"; result.Error != want {
+		t.Fatalf("result=%+v; want error %q", result, want)
+	}
+	calls, err := os.ReadFile(callsPath)
+	if err != nil || string(calls) != "-s serial-123 shell pidof com.example.app\n" {
+		t.Fatalf("expected only a PID query, got calls=%q err=%v", calls, err)
 	}
 }
 

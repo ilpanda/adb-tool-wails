@@ -11,7 +11,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	goruntime "runtime"
-	"strings"
 	"time"
 
 	"github.com/wailsapp/wails/v2/pkg/runtime"
@@ -66,8 +65,8 @@ func (a *App) ExecuteAction(ac Action) (result types.ExecResult) {
 		applog.Infof(applog.CategoryAction, "action_succeeded action=%s device=%s package=%s duration_ms=%d", action, ac.DeviceId, ac.TargetPackageName, duration)
 	}()
 
-	deviceName := adb.GetDeviceNameArray(a.adbPath)
-	if len(deviceName) == 0 {
+	// These dumps report their own ADB errors, including device selection failures.
+	if action != "view-all-activities" && action != "view-current-fragment" && len(adb.GetDeviceNameArray(a.adbPath)) == 0 {
 		result = types.NewExecResultErrorString("", i18n.T("no devices，请使用数据线连接手机，并打开开发者模式"))
 		return
 	}
@@ -95,7 +94,7 @@ func (a *App) ExecuteAction(ac Action) (result types.ExecResult) {
 	case "view-current-activity":
 		result = actions.GetCurrentPackageAndActivityName(param)
 	case "view-current-fragment":
-		result = a.getAllFragment(param)
+		result = actions.GetCurrentFragments(param)
 	case "view-all-activities":
 		result = actions.GetAllActivity(param)
 	case "screenshot":
@@ -171,20 +170,6 @@ func (a *App) ExecuteAction(ac Action) (result types.ExecResult) {
 		result = types.NewExecResultFromString(action, "", fmt.Sprintf(i18n.T("不支持的操作: %s"), action))
 	}
 	return
-}
-
-func (a *App) getAllFragment(param adb.ExecuteParams) types.ExecResult {
-	activityResult := actions.GetCurrentPackageAndActivityName(param)
-	res := activityResult.Res
-	packageName := ""
-	if res != "" && !strings.Contains(res, "no devices") && activityResult.Error == "" {
-		parts := strings.Split(res, "/")
-		packageName = strings.TrimSuffix(parts[0], "}")
-	} else {
-		return types.NewExecResultFromString("", "", res)
-	}
-	param.PackageName = packageName
-	return actions.GetAllFragment(param)
 }
 
 // OpenDeepLink 在设备上打开 Deep Link；packageName 非空时只在该应用内解析
